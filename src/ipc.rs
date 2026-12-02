@@ -394,8 +394,19 @@ fn peer_is_authorized(stream: &UnixStream) -> bool {
     if cred.uid == 0 || cred.uid == my_uid {
         return true;
     }
-    // Allow graphical session users with a live PipeWire socket (desktop or greeter).
-    Path::new(&format!("/run/user/{}/pipewire-0", cred.uid)).exists()
+    // Check systemd-logind seat0 active console UID (readable by unprivileged beatdropd).
+    if let Ok(seat) = std::fs::read_to_string("/run/systemd/seats/seat0") {
+        for line in seat.lines() {
+            if let Some(rest) = line.strip_prefix("ACTIVE_UID=") {
+                if rest.trim().parse::<u32>().ok() == Some(cred.uid) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Non-systemd fallback: require an active user runtime directory.
+    Path::new(&format!("/run/user/{}", cred.uid)).exists()
 }
 
 #[cfg(not(target_os = "linux"))]
