@@ -279,6 +279,12 @@ where
     let mut armed = false;
     let mut mixer_initialized = false;
     let wants_sense = sense.is_some();
+    let max_expected_vfs = cfg
+        .safety
+        .drivers
+        .iter()
+        .map(|d| d.amp.volts_full_scale)
+        .fold(0.0_f64, f64::max);
     let mut silent_periods: u64 = 0;
     let period_dur = Duration::from_secs_f64((period as f64) / (sample_rate as f64));
     let mut last_muted_tick = Instant::now();
@@ -369,6 +375,11 @@ where
                         info!(controls = n, wants_sense, "initialized hardware speaker mixer controls");
                     }
                     mixer_initialized = true;
+                }
+                if let Err(e) = lease.verify_amp_gain(max_expected_vfs) {
+                    let _ = lease.mute();
+                    loop_result = Err(RuntimeError::Lease(e));
+                    break;
                 }
                 if let Err(e) = output.prepare() {
                     let _ = lease.mute();
@@ -527,6 +538,7 @@ pub mod linux_rt {
     };
     use crate::config::{DeviceConfig, SenseMode};
     use crate::dsp::SpeakerPipeline;
+    use crate::lease::{LeaseError, LeaseParams, SpeakerLease};
     use crate::lease::linux::LinuxAlsaLease;
 
     // Standard Linux ioctl encoding (`include/uapi/asm-generic/ioctl.h`).
@@ -1303,7 +1315,34 @@ pub mod linux_rt {
             thread::sleep(std::time::Duration::from_millis(250));
         };
 
+        // 3b. Verify hardware TDM slot order against config before ever opening PCM or unmuting (#4).
+        if let Some(hw_slots) = lease.speaker_channel_map()? {
+            crate::lease::verify_speaker_channel_map(cfg, &hw_slots)
+                .map_err(|msg| RuntimeError::Lease(LeaseError::HardwareMismatch(msg)))?;
+            info!(channels = ?hw_slots, "verified kernel Speaker Channel Map against config");
+        }
+
+        // 3c. Configure speaker mixer routing (e.g. Speaker Playback Mux -> Secondary on MCA/M4 Air)
+        //     and enter strict SAFETY_LEASE mode BEFORE opening playback PCM (#13), then
+        //     immediately mute hardware fail-closed so fe_startup binds this process cleanly.
+        let wants_sense_pre = cfg
+            .safety
+            .drivers
+            .iter()
+            .any(|d| d.amp.sense_mode == crate::config::SenseMode::ClosedLoop);
+        if let Ok(n) = lease.init_speaker_mixer(wants_sense_pre) {
+            info!(
+                controls = n,
+                wants_sense = wants_sense_pre,
+                "pre-configured speaker mixer before entering strict safety lease"
+            );
+        }
+        lease.unmute(LeaseParams::default())?;
+        lease.mute()?;
+
         // 4. Open speaker playback PCM on the same card (strictly inside 8..20 ms ring).
+        //    Prefer "speaker"/"aop" (J616/J700/M5) and "secondary" (M4 Air J713 / M1-M3 MCA
+        //    dedicated speaker FE, leaving "primary" free for the headphone jack).
         let playback_path = opts
             .playback_pcm
             .clone()
@@ -1311,7 +1350,7 @@ pub mod linux_rt {
                 discover_pcm_on_card(
                     &ctl_path,
                     SNDRV_PCM_STREAM_PLAYBACK,
-                    &["speaker", "aop", "primary"],
+                    &["speaker", "aop", "secondary", "primary"],
                     &["headphone", "hdmi", "dp"],
                 )
             })

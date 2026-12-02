@@ -116,6 +116,8 @@ pub enum LeaseError {
     },
     #[error("speaker safety watchdog expired (hardware auto-muted)")]
     Expired,
+    #[error("hardware safety invariant mismatch: {0}")]
+    HardwareMismatch(String),
 }
 
 /// Abstract instant-mute lease interface (standard Linux ALSA control or in-process mock).
@@ -125,10 +127,75 @@ pub trait SpeakerLease: Send {
     fn mute(&mut self) -> Result<(), LeaseError>;
     fn status(&self) -> Result<LeaseStatus, LeaseError>;
     /// Initialize hardware amplifier mixer controls (`* Speaker Volume`, `* Amp Gain Volume`,
-    /// `* Speaker Switch`, `ISENSE`/`VSENSE`) once the unlock lease is held.
+    /// `* Speaker Switch`, `"Speaker Playback Mux"`, `ISENSE`/`VSENSE`).
     fn init_speaker_mixer(&mut self, _wants_sense: bool) -> Result<usize, LeaseError> {
         Ok(0)
     }
+    /// Read TDM-slot-ordered speaker driver labels from `"Speaker Channel Map"` if exposed.
+    fn speaker_channel_map(&self) -> Result<Option<Vec<String>>, LeaseError> {
+        Ok(None)
+    }
+    /// Read back speaker amplifier gain controls and verify they do not exceed
+    /// `max_expected_vfs` or the kernel-enforced gain cap.
+    fn verify_amp_gain(&self, _max_expected_vfs: f64) -> Result<(), LeaseError> {
+        Ok(())
+    }
+}
+
+/// Verify that the kernel's TDM-slot-ordered `"Speaker Channel Map"` matches the
+/// `DeviceConfig` driver count and tweeter/woofer role on every channel (#4).
+pub(crate) fn verify_speaker_channel_map(
+    cfg: &crate::config::DeviceConfig,
+    hw_slots: &[String],
+) -> Result<(), String> {
+    if hw_slots.len() != cfg.output_channels {
+        return Err(format!(
+            "kernel Speaker Channel Map has {} slots ({:?}), expected {} for AID{}",
+            hw_slots.len(),
+            hw_slots,
+            cfg.output_channels,
+            cfg.acoustic_id
+        ));
+    }
+    for (idx, (hw, drv)) in hw_slots.iter().zip(cfg.safety.drivers.iter()).enumerate() {
+        let hw_lc = hw.to_ascii_lowercase();
+        let drv_lc = drv.name.to_ascii_lowercase();
+        let hw_is_tweeter = hw_lc.contains("tweeter");
+        let drv_is_tweeter = drv_lc.starts_with("t_")
+            || drv_lc == "lt"
+            || drv_lc == "rt"
+            || drv_lc.contains("tweeter");
+        if hw_is_tweeter != drv_is_tweeter {
+            return Err(format!(
+                "channel {idx} role mismatch: hardware slot is '{hw}' (tweeter={hw_is_tweeter}) \
+                 but config driver '{}' has tweeter={drv_is_tweeter}",
+                drv.name
+            ));
+        }
+        // Verify L/R side on tweeters and on non-6ch layouts (on 6ch AID35, Apple's spp3 plist
+        // names all 4 identical woofers W_L_1/W_L_2/W_R_1/W_R_2 while FreakJoin routes L/R/L/R).
+        if hw_is_tweeter || cfg.output_channels <= 4 {
+            let hw_left = hw_lc.contains("left");
+            let hw_right = hw_lc.contains("right");
+            let drv_left = drv_lc == "l"
+                || drv_lc == "lw"
+                || drv_lc == "lt"
+                || drv_lc.contains("_l")
+                || drv_lc.contains("left");
+            let drv_right = drv_lc == "r"
+                || drv_lc == "rw"
+                || drv_lc == "rt"
+                || drv_lc.contains("_r")
+                || drv_lc.contains("right");
+            if (hw_left && drv_right && !drv_left) || (hw_right && drv_left && !drv_right) {
+                return Err(format!(
+                    "channel {idx} side mismatch: hardware slot is '{hw}' but config driver is '{}'",
+                    drv.name
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -142,8 +209,8 @@ pub mod linux {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DEFAULT_WATCHDOG_MS, LeaseError, LeaseParams, LeaseStatus, SPEAKER_FAULT_KCTL,
-        SPEAKER_MAGIC_STRICT, SPEAKER_UNLOCK_KCTL, SpeakerLease,
+        DEFAULT_WATCHDOG_MS, LeaseError, LeaseParams, LeaseStatus, SPEAKER_CHMAP_KCTL,
+        SPEAKER_FAULT_KCTL, SPEAKER_MAGIC_STRICT, SPEAKER_UNLOCK_KCTL, SpeakerLease,
     };
 
     // Standard Linux `<uapi/sound/asound.h>` constants and ABI structs (zero custom UAPI).
@@ -192,6 +259,7 @@ pub mod linux {
     union SndCtlElemValueUnion {
         integer: [libc::c_long; 128],
         integer64: [i64; 64],
+        enumerated: [u32; 128],
         bytes: [u8; 512],
     }
 
@@ -264,6 +332,8 @@ pub mod linux {
 
     const SNDRV_CTL_ELEM_TYPE_BOOLEAN: i32 = 1;
     const SNDRV_CTL_ELEM_TYPE_INTEGER: i32 = 2;
+    const SNDRV_CTL_ELEM_TYPE_ENUMERATED: i32 = 3;
+    const SNDRV_CTL_ELEM_TYPE_BYTES: i32 = 4;
 
     const SNDRV_CTL_IOCTL_ELEM_LIST: libc::c_ulong =
         ioc(IOC_READWRITE, 0x10, std::mem::size_of::<SndCtlElemList>());
@@ -441,8 +511,9 @@ pub mod linux {
                 }
                 let len = id.name.iter().position(|&b| b == 0).unwrap_or(id.name.len());
                 let name = std::str::from_utf8(&id.name[..len]).unwrap_or("");
+                let is_spk_mux = name == "Speaker Playback Mux";
                 let (is_vol, is_sw, is_sense) = super::classify_speaker_mixer_control(name);
-                if !is_vol && !is_sw && !is_sense {
+                if !is_vol && !is_sw && !is_sense && !is_spk_mux {
                     continue;
                 }
 
@@ -459,21 +530,28 @@ pub mod linux {
                     continue;
                 }
                 let count = (info.count as usize).clamp(1, 128);
-                let val: libc::c_long = if is_vol && info.elem_type == SNDRV_CTL_ELEM_TYPE_INTEGER {
-                    // `macaudio` clamps max to calibrated 0 dB / amp_gain when unlocked.
-                    unsafe { info.value.integer.max }
-                } else if is_sw && info.elem_type == SNDRV_CTL_ELEM_TYPE_BOOLEAN {
-                    1
-                } else if is_sense && info.elem_type == SNDRV_CTL_ELEM_TYPE_BOOLEAN {
-                    libc::c_long::from(wants_sense)
-                } else {
-                    continue;
-                };
-
                 let mut ev = SndCtlElemValue::new(id);
-                unsafe {
-                    for ch in 0..count {
-                        ev.value.integer[ch] = val;
+                if is_spk_mux && info.elem_type == SNDRV_CTL_ELEM_TYPE_ENUMERATED {
+                    // Route MCA speaker playback to Secondary (index 1: PCM1 TX on M1-M3,
+                    // PCM0 TX 4ch speakers on M4 Air T8132), leaving Primary free for jack.
+                    unsafe {
+                        ev.value.enumerated[0] = 1;
+                    }
+                } else {
+                    let val: libc::c_long = if is_vol && info.elem_type == SNDRV_CTL_ELEM_TYPE_INTEGER {
+                        // `macaudio` clamps max to calibrated 0 dB / amp_gain when unlocked.
+                        unsafe { info.value.integer.max }
+                    } else if is_sw && info.elem_type == SNDRV_CTL_ELEM_TYPE_BOOLEAN {
+                        1
+                    } else if is_sense && info.elem_type == SNDRV_CTL_ELEM_TYPE_BOOLEAN {
+                        libc::c_long::from(wants_sense)
+                    } else {
+                        continue;
+                    };
+                    unsafe {
+                        for ch in 0..count {
+                            ev.value.integer[ch] = val;
+                        }
                     }
                 }
                 if unsafe {
@@ -488,6 +566,140 @@ pub mod linux {
                 }
             }
             Ok(updated)
+        }
+
+        fn speaker_channel_map(&self) -> Result<Option<Vec<String>>, LeaseError> {
+            let id = SndCtlElemId::mixer(SPEAKER_CHMAP_KCTL);
+            let mut info: SndCtlElemInfo = unsafe { std::mem::zeroed() };
+            info.id = id;
+            if unsafe {
+                libc::ioctl(
+                    self.file.as_raw_fd(),
+                    SNDRV_CTL_IOCTL_ELEM_INFO as _,
+                    &mut info as *mut _,
+                )
+            } < 0
+            {
+                return Ok(None);
+            }
+            if info.elem_type != SNDRV_CTL_ELEM_TYPE_BYTES || info.count == 0 {
+                return Ok(None);
+            }
+            let mut ev = SndCtlElemValue::new(id);
+            let ret = unsafe {
+                libc::ioctl(
+                    self.file.as_raw_fd(),
+                    SNDRV_CTL_IOCTL_ELEM_READ as _,
+                    &mut ev as *mut _,
+                )
+            };
+            if ret < 0 {
+                return Err(LeaseError::Ioctl {
+                    op: "ELEM_READ(CHMAP)",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            let raw = unsafe { &ev.value.bytes[..(info.count as usize).min(512)] };
+            let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let s = std::str::from_utf8(&raw[..nul]).unwrap_or("").trim();
+            if s.is_empty() {
+                return Ok(None);
+            }
+            let slots: Vec<String> = s
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
+            Ok(Some(slots))
+        }
+
+        fn verify_amp_gain(&self, max_expected_vfs: f64) -> Result<(), LeaseError> {
+            let mut list: SndCtlElemList = unsafe { std::mem::zeroed() };
+            if unsafe {
+                libc::ioctl(
+                    self.file.as_raw_fd(),
+                    SNDRV_CTL_IOCTL_ELEM_LIST as _,
+                    &mut list as *mut _,
+                )
+            } < 0
+                || list.count == 0
+            {
+                return Ok(());
+            }
+            let total = (list.count as usize).min(512);
+            let mut ids: Vec<SndCtlElemId> = vec![unsafe { std::mem::zeroed() }; total];
+            list.offset = 0;
+            list.space = total as u32;
+            list.pids = ids.as_mut_ptr();
+            if unsafe {
+                libc::ioctl(
+                    self.file.as_raw_fd(),
+                    SNDRV_CTL_IOCTL_ELEM_LIST as _,
+                    &mut list as *mut _,
+                )
+            } < 0
+            {
+                return Ok(());
+            }
+
+            for &id in &ids[..(list.used as usize).min(total)] {
+                if id.iface != SNDRV_CTL_ELEM_IFACE_MIXER {
+                    continue;
+                }
+                let len = id.name.iter().position(|&b| b == 0).unwrap_or(id.name.len());
+                let name = std::str::from_utf8(&id.name[..len]).unwrap_or("");
+                if !name.ends_with("Amp Gain Volume")
+                    || name.starts_with("Jack ")
+                    || name.contains("Headphone")
+                {
+                    continue;
+                }
+                let mut info: SndCtlElemInfo = unsafe { std::mem::zeroed() };
+                info.id = id;
+                if unsafe {
+                    libc::ioctl(
+                        self.file.as_raw_fd(),
+                        SNDRV_CTL_IOCTL_ELEM_INFO as _,
+                        &mut info as *mut _,
+                    )
+                } < 0
+                    || info.elem_type != SNDRV_CTL_ELEM_TYPE_INTEGER
+                {
+                    continue;
+                }
+                let mut ev = SndCtlElemValue::new(id);
+                if unsafe {
+                    libc::ioctl(
+                        self.file.as_raw_fd(),
+                        SNDRV_CTL_IOCTL_ELEM_READ as _,
+                        &mut ev as *mut _,
+                    )
+                } < 0
+                {
+                    return Err(LeaseError::Ioctl {
+                        op: "ELEM_READ(AMP_GAIN)",
+                        source: std::io::Error::last_os_error(),
+                    });
+                }
+                let val = unsafe { ev.value.integer[0] };
+                let max_cap = unsafe { info.value.integer.max };
+                if val > max_cap {
+                    return Err(LeaseError::HardwareMismatch(format!(
+                        "{name} readback {val} exceeds kernel cap {max_cap}"
+                    )));
+                }
+                // TAS2764/SN012776 analog gain register step: 11.0 + 0.5*val dBV_peak -> Vpeak.
+                let hw_vfs = 10.0_f64.powf((11.0 + 0.5 * (val as f64)) / 20.0);
+                if max_expected_vfs.is_finite()
+                    && max_expected_vfs > 0.0
+                    && hw_vfs > max_expected_vfs * 1.20
+                {
+                    return Err(LeaseError::HardwareMismatch(format!(
+                        "{name} hardware Vfs ({hw_vfs:.2} V at step {val}) exceeds config volts_full_scale ({max_expected_vfs:.2} V)"
+                    )));
+                }
+            }
+            Ok(())
         }
     }
 

@@ -29,6 +29,8 @@ OOMScoreAdjust=-500
 
 # Hardening (privileged hardware safety boundary)
 NoNewPrivileges=yes
+AmbientCapabilities=CAP_SYS_RAWIO
+CapabilityBoundingSet=CAP_SYS_RAWIO
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

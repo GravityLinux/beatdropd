@@ -2127,4 +2127,80 @@ mod tests {
         assert!(saw_audio, "server did not receive active audio frame over Unix socket");
         assert!(saw_mute, "server did not observe immediate desktop mute flag");
     }
+
+    #[test]
+    fn safety_review_chmap_mixer_and_validation_regression_guards() {
+        use crate::lease::{classify_speaker_mixer_control, verify_speaker_channel_map};
+
+        // #10: Jack headphone DAC must NEVER be matched as a speaker volume control.
+        assert_eq!(
+            classify_speaker_mixer_control("Jack DAC Playback Volume"),
+            (false, false, false)
+        );
+        assert_eq!(
+            classify_speaker_mixer_control("Headphone Playback Volume"),
+            (false, false, false)
+        );
+        assert_eq!(
+            classify_speaker_mixer_control("Left Woofer DAC Playback Volume"),
+            (true, false, false)
+        );
+        assert_eq!(
+            classify_speaker_mixer_control("Left Tweeter Amp Gain Volume"),
+            (true, false, false)
+        );
+
+        // #4: Speaker Channel Map validation accepts valid M4 Air 4ch and rejects woofer/tweeter swap.
+        let cfg = sample_device_config(SenseMode::ClosedLoop);
+        let good_4ch: Vec<String> = [
+            "Left Woofer",
+            "Right Woofer",
+            "Left Tweeter",
+            "Right Tweeter",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(verify_speaker_channel_map(&cfg, &good_4ch).is_ok());
+
+        let swapped_wt: Vec<String> = [
+            "Left Woofer",
+            "Left Tweeter",
+            "Right Woofer",
+            "Right Tweeter",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert!(
+            verify_speaker_channel_map(&cfg, &swapped_wt).is_err(),
+            "woofer/tweeter slot swap must fail closed"
+        );
+
+        // #12: Physical config bounds reject disabled sample-peak control, amp>1, lookahead=0.
+        let mut bad_pk = cfg.clone();
+        bad_pk.safety.drivers[0].mechanical.control_sample_peak = false;
+        assert!(bad_pk.validate().is_err());
+
+        let mut bad_amp = cfg.clone();
+        bad_amp.safety.drivers[0].mechanical.amplitude_limit = 1.25;
+        assert!(bad_amp.validate().is_err());
+
+        let mut bad_la = cfg.clone();
+        bad_la.safety.lookahead_samples = 0;
+        assert!(bad_la.validate().is_err());
+
+        // #5 & #7: Worst-case 65 C ambient floor and steady-state magnet warm-start split.
+        let mut eng = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+        assert!(
+            eng.telemetry()[0].thermal.temp_coil_c >= 65.0,
+            "ambient floor must be >= 65 C"
+        );
+        eng.assume_warm_start();
+        let t_mag = eng.telemetry()[2].thermal.temp_magnet_c;
+        assert!(
+            t_mag > 65.0 + 10.0,
+            "warm start must initialize magnet rise from steady-state split, got {t_mag}"
+        );
+    }
 }
