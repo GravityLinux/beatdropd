@@ -1,0 +1,2 @@
+u beatdropd - "Gravity Speaker Protection Daemon" /var/lib/beatdropd /sbin/nologin
+m beatdropd audio

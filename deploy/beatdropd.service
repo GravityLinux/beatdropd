@@ -1,0 +1,43 @@
+[Unit]
+Description=Gravity Speaker Protection and Acoustic DSP Daemon
+Documentation=https://github.com/GravityLinux
+After=local-fs.target sound.target
+ConditionPathExists=/proc/device-tree/chosen/apple,acoustic-id
+
+[Service]
+Type=simple
+User=beatdropd
+Group=audio
+SupplementaryGroups=audio
+RuntimeDirectory=beatdropd
+RuntimeDirectoryMode=0755
+StateDirectory=beatdropd
+StateDirectoryMode=0750
+ExecStart=/usr/bin/beatdropd --config-dir /var/lib/beatdropd --state-file /var/lib/beatdropd/thermal_state.json --audio-socket /run/beatdropd/audio.sock --control-socket /run/beatdropd/control.sock
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+
+# Real-time audio & memory locking
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=70
+LimitMEMLOCK=infinity
+LimitRTPRIO=95
+OOMScoreAdjust=-500
+
+# Hardening (privileged hardware safety boundary)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=char-alsa rw
+ReadWritePaths=/var/lib/beatdropd /run/beatdropd
+
+[Install]
+WantedBy=multi-user.target

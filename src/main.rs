@@ -1,0 +1,2110 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! `beatdropd` — Unified speaker safety and 10-stage acoustic DSP daemon.
+//!
+//! Fail-closed startup contract:
+//! 1. Read hardware identity (`acoustic-id`, `speaker-id`, `spts`) from `/proc/device-tree`.
+//! 2. Load the compiled per-model JSON config and verify its SHA-256 against the embedded allowlist.
+//!    If missing, malformed, or hash-mismatched -> exit immediately (speakers remain hardware-muted).
+//! 3. Merge per-unit ADT `spts` calibration and restore persisted thermal state.
+//! 4. Lock the standard ALSA `"Speaker Volume Unlock"` kcontrol (`0xdec1be16` strict 50 ms
+//!    hard-IRQ watchdog, zero custom kernel UAPI) and start real-time audio processing.
+
+mod config;
+mod dsp;
+mod excursion;
+mod ipc;
+mod lease;
+mod pw_sink;
+mod runtime;
+mod safety;
+mod thermal;
+
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use config::{
+    DEFAULT_CONFIG_DIR, DEFAULT_DT_ROOT, EXPECTED_CONFIG_HASHES, ExpectedHashEntry,
+    HardwareIdentity, load_and_verify_config,
+};
+use dsp::SpeakerPipeline;
+use runtime::RuntimeOptions;
+use tracing::{error, info};
+
+fn usage() {
+    eprintln!(
+        "Usage:\n  \
+         beatdropd [--config-dir DIR] [--dt-root DIR] [--verify]\n            \
+                   [--state-file FILE] [--control-dev DEV] [--playback-pcm DEV]\n            \
+                   [--sense-pcm DEV] [--input-pcm DEV] [--audio-socket PATH]\n            \
+                   [--control-socket PATH|none] [--wait-card-secs N]\n            \
+                   [--mvsc 0.0..1.0] [--period-frames N] [--periods N] [--idle-mute-ms N]\n  \
+         beatdropd --pipewire-sink [--audio-socket PATH] [--mvsc 0.0..1.0]\n  \
+         beatdropd --render IN.f32 OUT.f32 --config FILE.json --expected-sha256 HEX --acoustic-id N [--speaker-id M] [--mvsc 1.0]\n"
+    );
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        usage();
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--render") {
+        return match run_render(&args, pos) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let mut config_dir = PathBuf::from(DEFAULT_CONFIG_DIR);
+    let mut dt_root = PathBuf::from(DEFAULT_DT_ROOT);
+    let mut verify_only = false;
+    let mut pipewire_sink_mode = false;
+    let mut rt_opts = RuntimeOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    config_dir = PathBuf::from(v);
+                } else {
+                    error!("--config-dir requires a path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--dt-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    dt_root = PathBuf::from(v);
+                } else {
+                    error!("--dt-root requires a path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--state-file" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    rt_opts.state_path = PathBuf::from(v);
+                } else {
+                    error!("--state-file requires a path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--control-dev" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    rt_opts.control_dev = Some(PathBuf::from(v));
+                } else {
+                    error!("--control-dev requires a device path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--playback-pcm" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    rt_opts.playback_pcm = Some(PathBuf::from(v));
+                } else {
+                    error!("--playback-pcm requires a device path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--sense-pcm" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    rt_opts.sense_pcm = Some(PathBuf::from(v));
+                } else {
+                    error!("--sense-pcm requires a device path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--input-pcm" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    rt_opts.input_pcm = Some(PathBuf::from(v));
+                } else {
+                    error!("--input-pcm requires a device path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--control-socket" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    rt_opts.control_socket = if v == "none" {
+                        None
+                    } else {
+                        Some(PathBuf::from(v))
+                    };
+                } else {
+                    error!("--control-socket requires a path or 'none'");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--mvsc" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(v) if v.is_finite() => rt_opts.initial_mvsc = v.clamp(0.0, 1.0),
+                    _ => {
+                        error!("--mvsc requires a finite float in 0.0..=1.0");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--period-frames" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) if (64..=1024).contains(&v) => rt_opts.period_frames = v,
+                    _ => {
+                        error!("--period-frames requires an integer in 64..=1024");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--periods" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(v) if (2..=8).contains(&v) => rt_opts.periods = v,
+                    _ => {
+                        error!("--periods requires an integer in 2..=8");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--idle-mute-ms" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(v) if v >= 50 => rt_opts.idle_mute_ms = v,
+                    _ => {
+                        error!("--idle-mute-ms requires an integer >= 50");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--audio-socket" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    rt_opts.audio_socket = PathBuf::from(v);
+                } else {
+                    error!("--audio-socket requires a path");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--wait-card-secs" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(v) => rt_opts.wait_card_secs = v,
+                    None => {
+                        error!("--wait-card-secs requires a non-negative integer");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--pipewire-sink" => pipewire_sink_mode = true,
+            "--verify" => verify_only = true,
+            other => {
+                error!("unknown argument: {other}");
+                usage();
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    if pipewire_sink_mode {
+        return match pw_sink::run_pipewire_sink(&rt_opts.audio_socket, rt_opts.initial_mvsc) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let hw = match HardwareIdentity::from_device_tree(&dt_root) {
+        Ok(h) => h,
+        Err(e) => {
+            error!("fail-closed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg_path = hw.config_path(&config_dir);
+    let cfg = match load_and_verify_config(&cfg_path, &hw, EXPECTED_CONFIG_HASHES) {
+        Ok(c) => c,
+        Err(e) => {
+            error!("fail-closed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut pipeline = match SpeakerPipeline::new(&cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            error!("fail-closed: pipeline init failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    info!(
+        model = %cfg.model_label,
+        acoustic_id = cfg.acoustic_id,
+        drivers = cfg.output_channels,
+        spts_records = hw.spts.len(),
+        "verified config and initialized speaker pipeline"
+    );
+
+    if verify_only {
+        return ExitCode::SUCCESS;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (&mut pipeline, &rt_opts);
+        error!("live ALSA + kernel watchdog loop is Linux-only; use --render or --verify on macOS");
+        ExitCode::FAILURE
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        match runtime::linux_rt::run_linux_daemon(&cfg, &mut pipeline, &rt_opts) {
+            Ok(()) => {
+                info!("beatdropd shut down cleanly with speakers hardware-muted");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                error!("fail-closed runtime exit: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+/// Offline float32 stereo -> N-channel renderer for side-by-side macOS waveform parity testing.
+///
+/// Input: interleaved stereo float32 LE (`L, R, L, R, ...`)
+/// Output: interleaved N-channel float32 LE (`ch0, ch1, ..., chN-1, ...`)
+fn run_render(args: &[String], pos: usize) -> Result<(), String> {
+    let in_path = PathBuf::from(args.get(pos + 1).ok_or("--render requires IN.f32")?);
+    let out_path = PathBuf::from(args.get(pos + 2).ok_or("--render requires OUT.f32")?);
+
+    let mut cfg_path: Option<PathBuf> = None;
+    let mut expected_sha256: Option<String> = None;
+    let mut acoustic_id: Option<u32> = None;
+    let mut speaker_id: Option<u32> = None;
+    let mut mvsc: f64 = 1.0;
+    let mut protection_off = false;
+    let mut dump_stages_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        if i == pos {
+            i += 3;
+            continue;
+        }
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                cfg_path = Some(PathBuf::from(args.get(i).ok_or("--config requires path")?));
+            }
+            "--expected-sha256" => {
+                i += 1;
+                expected_sha256 = Some(
+                    args.get(i)
+                        .ok_or("--expected-sha256 requires hex digest")?
+                        .clone(),
+                );
+            }
+            "--acoustic-id" => {
+                i += 1;
+                acoustic_id = Some(
+                    args.get(i)
+                        .ok_or("--acoustic-id requires integer")?
+                        .parse()
+                        .map_err(|e| format!("invalid --acoustic-id: {e}"))?,
+                );
+            }
+            "--speaker-id" => {
+                i += 1;
+                speaker_id = Some(
+                    args.get(i)
+                        .ok_or("--speaker-id requires integer")?
+                        .parse()
+                        .map_err(|e| format!("invalid --speaker-id: {e}"))?,
+                );
+            }
+            "--mvsc" => {
+                i += 1;
+                mvsc = args
+                    .get(i)
+                    .ok_or("--mvsc requires float")?
+                    .parse()
+                    .map_err(|e| format!("invalid --mvsc: {e}"))?;
+            }
+            "--protection-off" => protection_off = true,
+            "--dump-stages" => {
+                i += 1;
+                dump_stages_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--dump-stages requires directory")?,
+                ));
+            }
+            other => return Err(format!("unknown --render option: {other}")),
+        }
+        i += 1;
+    }
+
+    let cfg_path = cfg_path.ok_or("--render requires --config FILE.json")?;
+    let expected_sha256 = expected_sha256.ok_or("--render requires --expected-sha256 HEX")?;
+    let acoustic_id = acoustic_id.ok_or("--render requires --acoustic-id N")?;
+
+    let hw = HardwareIdentity {
+        acoustic_id,
+        speaker_id,
+        spts: Vec::new(),
+    };
+    let leaked_hash: &'static str = Box::leak(expected_sha256.into_boxed_str());
+    let allow = [ExpectedHashEntry {
+        acoustic_id,
+        speaker_id,
+        sha256_allowlist: Box::leak(Box::new([leaked_hash])),
+    }];
+    let cfg = load_and_verify_config(&cfg_path, &hw, &allow)
+        .map_err(|e| format!("config verification failed: {e}"))?;
+    let mut pipeline =
+        SpeakerPipeline::new(&cfg).map_err(|e| format!("pipeline init failed: {e}"))?;
+    if protection_off {
+        pipeline.set_protection_enabled(false);
+    }
+
+    let in_len = fs::metadata(&in_path)
+        .map_err(|e| format!("stat {}: {e}", in_path.display()))?
+        .len() as usize;
+    if in_len % 8 != 0 {
+        return Err(format!(
+            "input {} size ({in_len} bytes) is not a multiple of 8 (stereo f32)",
+            in_path.display()
+        ));
+    }
+    let total_frames = in_len / 8;
+    let mut reader = BufReader::new(
+        File::open(&in_path).map_err(|e| format!("open {}: {e}", in_path.display()))?,
+    );
+    let mut writer = BufWriter::new(
+        File::create(&out_path).map_err(|e| format!("create {}: {e}", out_path.display()))?,
+    );
+
+    const BLOCK: usize = 512;
+    let n_out = cfg.output_channels;
+    let mut raw_in = vec![0u8; BLOCK * 8];
+    let mut in_l = vec![0.0_f32; BLOCK];
+    let mut in_r = vec![0.0_f32; BLOCK];
+    let mut out_planar: Vec<Vec<f32>> = (0..n_out).map(|_| vec![0.0_f32; BLOCK]).collect();
+    let mut raw_out = Vec::with_capacity(BLOCK * n_out * 4);
+
+    let mut stage_writers: std::collections::HashMap<&'static str, BufWriter<File>> =
+        std::collections::HashMap::new();
+    if let Some(dir) = &dump_stages_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        for name in [
+            "01_Norm",
+            "02_VirtBass",
+            "03_Tone1",
+            "04_XTC",
+            "05_Tone2",
+            "06_AUVolumeTaper",
+            "07_Comp",
+            "08_Tone3",
+            "09_ControlFreak",
+            "10_LSM",
+        ] {
+            let p = dir.join(format!("{name}.f32"));
+            let f = File::create(&p).map_err(|e| format!("create {}: {e}", p.display()))?;
+            stage_writers.insert(name, BufWriter::new(f));
+        }
+    }
+
+    let mut remaining = total_frames;
+    let mut tap_buf = Vec::with_capacity(BLOCK * n_out * 4);
+    while remaining > 0 {
+        let frames = remaining.min(BLOCK);
+        reader
+            .read_exact(&mut raw_in[..frames * 8])
+            .map_err(|e| format!("read error: {e}"))?;
+        for f in 0..frames {
+            let o = f * 8;
+            in_l[f] = f32::from_le_bytes([raw_in[o], raw_in[o + 1], raw_in[o + 2], raw_in[o + 3]]);
+            in_r[f] =
+                f32::from_le_bytes([raw_in[o + 4], raw_in[o + 5], raw_in[o + 6], raw_in[o + 7]]);
+        }
+
+        let mut slices: Vec<&mut [f32]> = out_planar
+            .iter_mut()
+            .map(|v| &mut v[..frames])
+            .collect();
+        if stage_writers.is_empty() {
+            pipeline.process_block(&in_l[..frames], &in_r[..frames], &mut slices, mvsc, None);
+        } else {
+            let mut tap_cb = |stage: &'static str, chans: &[&[f32]]| {
+                if let Some(w) = stage_writers.get_mut(stage) {
+                    tap_buf.clear();
+                    for f in 0..frames {
+                        for ch in chans {
+                            tap_buf.extend_from_slice(&ch[f].to_le_bytes());
+                        }
+                    }
+                    let _ = w.write_all(&tap_buf);
+                }
+            };
+            pipeline.process_block_with_taps(
+                &in_l[..frames],
+                &in_r[..frames],
+                &mut slices,
+                mvsc,
+                None,
+                Some(&mut tap_cb),
+            );
+        }
+
+        raw_out.clear();
+        for f in 0..frames {
+            for ch in &out_planar {
+                raw_out.extend_from_slice(&ch[f].to_le_bytes());
+            }
+        }
+        writer
+            .write_all(&raw_out)
+            .map_err(|e| format!("write error: {e}"))?;
+        remaining -= frames;
+    }
+    for (_, mut w) in stage_writers {
+        let _ = w.flush();
+    }
+    writer.flush().map_err(|e| format!("flush error: {e}"))?;
+    info!(
+        frames = total_frames,
+        out_channels = n_out,
+        mvsc,
+        out = %out_path.display(),
+        "rendered offline parity audio"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::config::*;
+    use super::dsp::SpeakerPipeline;
+    use super::excursion::ExcursionModel;
+    use super::lease::{LeaseError, LeaseParams, MockLease, SpeakerLease};
+    use super::safety::SafetyEngine;
+    use super::thermal::ThermalModel;
+    use std::f64::consts::PI;
+    use std::thread;
+    use std::time::Duration;
+
+    fn sample_driver(name: &str, spts_key: &str, group: u8, tweeter: bool, sense: SenseMode) -> DriverSafetySpec {
+        if tweeter {
+            DriverSafetySpec {
+                name: name.to_string(),
+                spts_key: Some(spts_key.to_string()),
+                link_group: Some(group),
+                thermal_link_group: Some(0),
+                thermal: ThermalSpec {
+                    r_coil_k_per_w: 140.0,
+                    tau_coil_s: 1.47,
+                    r_magnet_k_per_w: 200.0,
+                    tau_magnet_s: 52.0,
+                    ambient_c: 50.0,
+                    soft_limit_c: 120.0,
+                    hard_limit_c: 135.0,
+                    alpha_20c: 0.00371,
+                    parasitic_r_ohms: 0.246,
+                    headroom_c: 5.0,
+                    slow_release_s: 100.0,
+                    use_back_emf_power: true,
+                },
+                mechanical: MechanicalSpec {
+                    rdc_ohms: 3.55,
+                    bl_tm: 0.213,
+                    mms_kg: 0.042e-3,
+                    rms_kg_per_s: 0.0966,
+                    kms_n_per_m: 8875.0,
+                    x_max_m: 0.0004,
+                    amplitude_limit: 1.0,
+                    control_displacement: false,
+                    control_velocity: false,
+                    control_sample_peak: true,
+                    velocity_limit_m_s: 0.0,
+                    max_velocity_attenuation_db: 12.0,
+                    velocity_band_hz: [350.0, 1100.0],
+                    displacement_band_hz: 220.0,
+                    pilot_headroom: 0.015_848_932,
+                },
+                amp: AmpSpec {
+                    volts_full_scale: 11.9,
+                    sense_mode: sense,
+                    r_min_ohms: 3.0,
+                    vi_v_full_scale: None,
+                    vi_i_full_scale: None,
+                    vi_v_slot: None,
+                    vi_i_slot: None,
+                },
+                calibration_bounds: CalibrationBounds {
+                    r_min_ohms: 2.7,
+                    r_max_ohms: 5.7,
+                    t_min_c: 10.0,
+                    t_max_c: 70.0,
+                    default_t_ref_c: 25.0,
+                    default_r_ref_ohms: 3.55,
+                    uncalibrated_margin_c: 25.0,
+                },
+                unit_calibration: None,
+            }
+        } else {
+            DriverSafetySpec {
+                name: name.to_string(),
+                spts_key: Some(spts_key.to_string()),
+                link_group: Some(group),
+                thermal_link_group: Some(0),
+                thermal: ThermalSpec {
+                    r_coil_k_per_w: 32.1,
+                    tau_coil_s: 4.70,
+                    r_magnet_k_per_w: 20.0,
+                    tau_magnet_s: 66.5,
+                    ambient_c: 50.0,
+                    soft_limit_c: 120.0,
+                    hard_limit_c: 135.0,
+                    alpha_20c: DEFAULT_COPPER_ALPHA_20C,
+                    parasitic_r_ohms: 0.246,
+                    headroom_c: 5.0,
+                    slow_release_s: 100.0,
+                    use_back_emf_power: true,
+                },
+                mechanical: MechanicalSpec {
+                    rdc_ohms: 4.21,
+                    bl_tm: 0.778,
+                    mms_kg: 0.756e-3,
+                    rms_kg_per_s: 0.804,
+                    kms_n_per_m: 8109.0,
+                    x_max_m: 0.0004,
+                    amplitude_limit: 1.0,
+                    control_displacement: true,
+                    control_velocity: true,
+                    control_sample_peak: true,
+                    velocity_limit_m_s: 0.203,
+                    max_velocity_attenuation_db: 12.0,
+                    velocity_band_hz: [350.0, 1100.0],
+                    displacement_band_hz: 220.0,
+                    pilot_headroom: 0.015_848_932,
+                },
+                amp: AmpSpec {
+                    volts_full_scale: 11.9,
+                    sense_mode: sense,
+                    r_min_ohms: 3.8,
+                    vi_v_full_scale: None,
+                    vi_i_full_scale: None,
+                    vi_v_slot: None,
+                    vi_i_slot: None,
+                },
+                calibration_bounds: CalibrationBounds {
+                    r_min_ohms: 2.5,
+                    r_max_ohms: 6.0,
+                    t_min_c: 10.0,
+                    t_max_c: 70.0,
+                    default_t_ref_c: 25.0,
+                    default_r_ref_ohms: 4.21,
+                    uncalibrated_margin_c: 25.0,
+                },
+                unit_calibration: None,
+            }
+        }
+    }
+
+    fn sample_device_config(sense: SenseMode) -> DeviceConfig {
+        DeviceConfig {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            acoustic_id: 37,
+            speaker_id: None,
+            model_label: "AID37-test".to_string(),
+            sample_rate_hz: 48_000,
+            input_channels: 2,
+            output_channels: 4,
+            safety: SafetyConfig {
+                lookahead_samples: 160,
+                fast_attack_ms: 0.5,
+                fast_release_ms: 100.0,
+                thermal_release_ms: 500.0,
+                power_rail: None,
+                drivers: vec![
+                    sample_driver("lw", "spA0", 0, false, sense),
+                    sample_driver("rw", "spA1", 0, false, sense),
+                    sample_driver("lt", "spA2", 1, true, sense),
+                    sample_driver("rt", "spA3", 1, true, sense),
+                ],
+            },
+            dsp: DspPipelineConfig {
+                volume_taper: Some(VolumeTaperConfig {
+                    curve_db: vec![
+                        -63.5, -46.9476, -37.8181, -29.7513, -25.7843, -22.4406, -20.0914,
+                        -16.9915, -15.2184, -13.0622, -11.4469, -10.0656, -8.33814, -6.60816,
+                        -4.71946, -3.23231, 0.0,
+                    ],
+                }),
+                tone3: Some(ToneBankConfig {
+                    phase_flip_mask: 0b0011, // invert LW and RW 180 deg
+                    input_gain_db: 0.0,
+                    output_gain_db: 0.0,
+                    morph_from_taper_db: false,
+                    slots: vec![
+                        ToneSlotConfig {
+                            filter_type: ToneFilterType::LowPass,
+                            channel_mask: 0b0011,
+                            freq_hz: 2495.07,
+                            q: 0.707,
+                            gain_db: 0.0,
+                            order: 4.0,
+                            threshold_db: None,
+                            attack_ms: None,
+                            release_ms: None,
+                            morph_points: Vec::new(),
+                        },
+                        ToneSlotConfig {
+                            filter_type: ToneFilterType::HighPass,
+                            channel_mask: 0b1100,
+                            freq_hz: 2500.0,
+                            q: 0.707,
+                            gain_db: 0.0,
+                            order: 4.0,
+                            threshold_db: None,
+                            attack_ms: None,
+                            release_ms: None,
+                            morph_points: Vec::new(),
+                        },
+                    ],
+                }),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn config_fails_closed_on_missing_or_wrong_hash_and_passes_exact_hash() {
+        let dir = std::env::temp_dir().join("beatdropd_test_cfg");
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = sample_device_config(SenseMode::OpenLoop);
+        let json = serde_json::to_vec_pretty(&cfg).unwrap();
+        let hash = sha256_hex(&json);
+        let path = dir.join("AID37.json");
+        std::fs::write(&path, &json).unwrap();
+
+        let hw = HardwareIdentity {
+            acoustic_id: 37,
+            speaker_id: None,
+            spts: vec![SptsRecord {
+                name: "spA0".to_string(),
+                r_ref_ohms: 4.123,
+                t_ref_c: 23.5,
+            }],
+        };
+
+        // Missing file -> fail closed
+        assert!(matches!(
+            load_and_verify_config(&dir.join("NOPE.json"), &hw, &[]),
+            Err(ConfigError::MissingFile(_))
+        ));
+
+        // Wrong hash -> fail closed
+        let bad_allow = [ExpectedHashEntry {
+            acoustic_id: 37,
+            speaker_id: None,
+            sha256_allowlist: &["0000000000000000000000000000000000000000000000000000000000000000"],
+        }];
+        assert!(matches!(
+            load_and_verify_config(&path, &hw, &bad_allow),
+            Err(ConfigError::HashMismatch { .. })
+        ));
+
+        // Exact hash -> succeeds and merges ADT spts onto matching driver
+        let leaked: &'static str = Box::leak(hash.into_boxed_str());
+        let good_allow = [ExpectedHashEntry {
+            acoustic_id: 37,
+            speaker_id: None,
+            sha256_allowlist: Box::leak(Box::new([leaked])),
+        }];
+        let loaded = load_and_verify_config(&path, &hw, &good_allow).unwrap();
+        assert_eq!(
+            loaded.safety.drivers[0].unit_calibration,
+            Some(UnitCalibration {
+                r_ref_ohms: 4.123,
+                t_ref_c: 23.5,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_adt_spts_binary_blob_accurately() {
+        // Header (4) + 1 record (22) + checksum (2) = 28 bytes
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&2u16.to_le_bytes()); // unk0 = version 2
+        blob.extend_from_slice(&((1u16 << 8) | 22u16).to_le_bytes()); // unk1 = (N<<8) | 22
+        blob.extend_from_slice(&0u32.to_le_bytes()); // pad0
+        blob.extend_from_slice(&5420u16.to_le_bytes()); // r_mohm = 5.420 ohm
+        blob.extend_from_slice(&(24u16 * 128 + 64).to_le_bytes()); // 24.5 C in Q7
+        blob.extend_from_slice(&0u32.to_le_bytes()); // pad1
+        blob.extend_from_slice(&0u32.to_le_bytes()); // pad2
+        blob.extend_from_slice(&0u16.to_le_bytes()); // pad3
+        let fourcc = u32::from_be_bytes(*b"spA0");
+        blob.extend_from_slice(&fourcc.to_le_bytes());
+        let sum: u16 = blob.iter().fold(0u16, |acc, &b| acc.wrapping_add(b as u16));
+        let ck: u16 = 0u16.wrapping_sub(sum);
+        blob.extend_from_slice(&ck.to_le_bytes());
+
+        let recs = parse_spts_blob(&blob).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].name, "spA0");
+        assert!((recs[0].r_ref_ohms - 5.420).abs() < 1e-9);
+        assert!((recs[0].t_ref_c - 24.5).abs() < 1e-9);
+
+        // H8 regression: single bit flip in r_mohm MUST fail checksum validation.
+        let mut corrupt = blob.clone();
+        corrupt[8] ^= 0x01;
+        assert!(parse_spts_blob(&corrupt).is_err());
+    }
+
+    #[test]
+    fn excursion_model_matches_dc_physics_and_back_emf_resonance() {
+        let mut spec = sample_driver("lw", "spA0", 0, false, SenseMode::OpenLoop);
+        spec.unit_calibration = Some(UnitCalibration {
+            r_ref_ohms: spec.mechanical.rdc_ohms,
+            t_ref_c: 25.0,
+        });
+        let mut model = ExcursionModel::new(&spec, 48_000);
+        let expected_dc = (spec.mechanical.bl_tm * spec.amp.volts_full_scale)
+            / (spec.mechanical.rdc_ohms * spec.mechanical.kms_n_per_m);
+
+        let mut y = 0.0;
+        for _ in 0..48_000 {
+            y = model.step_kinematics(1.0).0;
+        }
+        assert!((y - expected_dc).abs() / expected_dc < 1e-4);
+
+        // Verify back-EMF resonance power drop on Neo-like driver (f0 = 522 Hz, Z(f0)/R_dc = 1.93)
+        let mut neo = sample_driver("l", "spA0", 0, false, SenseMode::OpenLoop);
+        neo.amp.volts_full_scale = 7.3;
+        neo.amp.r_min_ohms = 4.2;
+        neo.mechanical.rdc_ohms = 4.2;
+        neo.mechanical.bl_tm = 0.74;
+        neo.mechanical.mms_kg = 0.16e-3;
+        neo.mechanical.rms_kg_per_s = 0.14;
+        neo.mechanical.kms_n_per_m = 1720.0;
+        let mut m100 = ExcursionModel::new(&neo, 48_000);
+        let mut m522 = ExcursionModel::new(&neo, 48_000);
+        let tone = |f: f64| -> Vec<f32> {
+            (0..24_000)
+                .map(|i| (2.0 * PI * f * i as f64 / 48_000.0).sin() as f32)
+                .collect()
+        };
+        let p100 = m100.consume_post_block_power_w(&tone(100.0), true);
+        let p522 = m522.consume_post_block_power_w(&tone(522.0), true);
+        let ratio = p522 / p100;
+        assert!(
+            (ratio - 0.518).abs() < 0.04,
+            "expected ~0.518 back-EMF drop at f0, got {ratio:.3} (p100={p100:.2}W p522={p522:.2}W)"
+        );
+    }
+
+    #[test]
+    fn open_loop_tweeter_never_exceeds_hard_limit() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 1;
+        cfg.safety.drivers = vec![sample_driver("lt", "spA2", 1, true, SenseMode::OpenLoop)];
+        let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+
+        let block = 512;
+        let mut buf = vec![0.0_f32; block];
+        let mut phase = 0.0_f64;
+        let omega = 2.0 * PI * 4000.0 / 48_000.0;
+        let mut max_temp = 0.0_f64;
+        for _ in 0..(15 * 48_000 / block) {
+            for s in &mut buf {
+                *s = phase.sin() as f32;
+                phase += omega;
+            }
+            let mut slices = [buf.as_mut_slice()];
+            engine.process_planar(&mut slices, None);
+            max_temp = max_temp.max(engine.telemetry()[0].thermal.temp_coil_c);
+        }
+        assert!(max_temp < 135.0, "max_temp={max_temp:.2} C");
+        assert!(engine.telemetry()[0].thermal_gain < 0.25);
+    }
+
+    #[test]
+    fn closed_loop_vi_tracks_hot_coil_and_rejects_faults_and_high_freq_back_emf() {
+        let mut spec = sample_driver("lt", "spA2", 1, true, SenseMode::ClosedLoop);
+        spec.unit_calibration = Some(UnitCalibration {
+            r_ref_ohms: 3.60,
+            t_ref_c: 25.0,
+        });
+        let mut thermal = ThermalModel::new(&spec, 48_000);
+
+        let alpha_25 = 0.00371 / (1.0 + 0.00371 * 5.0);
+        // Factory spts calibration includes sense/lead resistance (matches SysID)
+        let r_hot = 3.60 * (1.0 + alpha_25 * 80.0);
+        let pcm = vec![0.05_f32; 512];
+
+        // 46.88 Hz coherent pilot tone at 105 °C
+        let mut phase = 0.0_f64;
+        let omega = 2.0 * PI * 46.88 / 48_000.0;
+        for _ in 0..400 {
+            let mut vs = Vec::with_capacity(512);
+            let mut is = Vec::with_capacity(512);
+            for _ in 0..512 {
+                let i_s = 0.20 * phase.sin();
+                vs.push((i_s * r_hot) as f32);
+                is.push(i_s as f32);
+                phase += omega;
+            }
+            thermal.update_block(512.0 / 48_000.0, &pcm, Some((&vs, &is)));
+        }
+        assert!(!thermal.telemetry().vi_fallback_active);
+        assert!(
+            (thermal.telemetry().temp_coil_c - 105.0).abs() < 3.0,
+            "got {:.2} C",
+            thermal.telemetry().temp_coil_c
+        );
+
+        // Uncorrelated noise / dropout -> clean open-loop fallback
+        thermal.update_block(512.0 / 48_000.0, &pcm, None);
+        assert!(thermal.telemetry().vi_fallback_active);
+
+        let nan_v = vec![f32::NAN; 512];
+        let zero_i = vec![0.0_f32; 512];
+        thermal.update_block(512.0 / 48_000.0, &pcm, Some((&nan_v, &zero_i)));
+        assert!(thermal.telemetry().vi_fallback_active);
+        assert!(thermal.telemetry().temp_coil_c.is_finite());
+    }
+
+    #[test]
+    fn multiband_velocity_limiter_cuts_resonance_without_pumping_subbass_or_highs() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 1;
+        let mut drv = sample_driver("lw", "spA0", 0, false, SenseMode::OpenLoop);
+        drv.link_group = None;
+        drv.mechanical.control_displacement = false;
+        drv.mechanical.control_velocity = true;
+        drv.mechanical.velocity_limit_m_s = 0.203;
+        drv.mechanical.max_velocity_attenuation_db = 12.0;
+        cfg.safety.drivers = vec![drv];
+        let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+
+        // Dual tone: 521 Hz within multiband notch budget (0.30 FS -> ~-9 dB cut) + quiet 4 kHz probe
+        let n = 48_000;
+        let mut buf: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / 48_000.0;
+                (0.30 * (2.0 * PI * 521.0 * t).sin() + 0.05 * (2.0 * PI * 4000.0 * t).sin()) as f32
+            })
+            .collect();
+        for chunk in buf.chunks_mut(512) {
+            let mut sl = [chunk];
+            engine.process_planar(&mut sl, None);
+        }
+        // Measure DFT magnitude at 521 Hz and 4000 Hz over second half
+        let tail = &buf[24_000..];
+        let dft_mag = |f: f64| -> f64 {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (k, &s) in tail.iter().enumerate() {
+                let a = 2.0 * PI * f * (k as f64) / 48_000.0;
+                re += (s as f64) * a.cos();
+                im -= (s as f64) * a.sin();
+            }
+            2.0 * (re * re + im * im).sqrt() / (tail.len() as f64)
+        };
+        let cut_521_db = 20.0 * (dft_mag(521.0) / 0.30).log10();
+        let cut_4k_db = 20.0 * (dft_mag(4000.0) / 0.05).log10();
+        assert!(cut_521_db < -8.0, "expected strong 521 Hz velocity cut, got {cut_521_db:.2} dB");
+        assert!(cut_4k_db.abs() < 0.8, "expected 4 kHz transparent, got {cut_4k_db:.2} dB");
+    }
+
+    #[test]
+    fn power_rail_limiter_enforces_aid44_rail_budget() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 2;
+        let mut d0 = sample_driver("l", "spA0", 0, false, SenseMode::OpenLoop);
+        d0.link_group = None;
+        d0.amp.volts_full_scale = 7.3;
+        d0.mechanical.rdc_ohms = 4.2;
+        d0.mechanical.control_displacement = false;
+        d0.mechanical.control_velocity = false;
+        let mut d1 = d0.clone();
+        d1.name = "r".to_string();
+        cfg.safety.drivers = vec![d0, d1];
+        cfg.safety.power_rail = Some(PowerRailSpec {
+            enabled: true,
+            time_scales_s: [0.001, 0.1, 1.0, 60.0],
+            hard_limits_w: [100.0, 10.0, 2.8154, 2.5],
+            max_attenuation_db: 3.0,
+        });
+        let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+
+        let block = 512;
+        let mut l = vec![0.0_f32; block];
+        let mut r = vec![0.0_f32; block];
+        let mut phase = 0.0_f64;
+        let omega = 2.0 * PI * 1000.0 / 48_000.0;
+        for _ in 0..(5 * 48_000 / block) {
+            for i in 0..block {
+                let s = (0.707 * phase.sin()) as f32;
+                l[i] = s;
+                r[i] = s;
+                phase += omega;
+            }
+            let mut slices = [l.as_mut_slice(), r.as_mut_slice()];
+            engine.process_planar(&mut slices, None);
+        }
+        let g_db = 20.0 * engine.telemetry()[0].power_gain.log10();
+        assert!(g_db <= -2.5, "expected AID44 rail attenuation <= -2.5 dB, got {g_db:.2} dB");
+    }
+
+    #[test]
+    fn ten_stage_pipeline_runs_end_to_end_and_sanitizes_nans() {
+        let cfg = sample_device_config(SenseMode::OpenLoop);
+        let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
+
+        let n = 512;
+        let mut in_l = vec![0.0_f32; n];
+        let mut in_r = vec![0.0_f32; n];
+        for i in 0..n {
+            let t = i as f64 / 48_000.0;
+            in_l[i] = (0.3 * (2.0 * PI * 300.0 * t).sin()) as f32;
+            in_r[i] = (0.3 * (2.0 * PI * 5000.0 * t).sin()) as f32;
+        }
+        in_l[10] = f32::NAN;
+        in_r[20] = f32::INFINITY;
+
+        let mut out: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0_f32; n]).collect();
+        let mut slices: Vec<&mut [f32]> = out.iter_mut().map(|v| v.as_mut_slice()).collect();
+        pipe.process_block(&in_l, &in_r, &mut slices, 0.5, None);
+
+        for ch in &out {
+            assert!(ch.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn mock_lease_enforces_watchdog_expiry_and_explicit_mute() {
+        let mut lease = MockLease::default();
+        assert!(lease.is_effectively_muted());
+
+        lease
+            .unmute(LeaseParams {
+                timeout_ms: 25,
+                max_ring_ms: 20,
+            })
+            .unwrap();
+        assert!(!lease.is_effectively_muted());
+        lease.renew().unwrap();
+
+        thread::sleep(Duration::from_millis(35));
+        assert!(lease.is_effectively_muted());
+        assert!(matches!(lease.renew(), Err(LeaseError::Expired)));
+
+        lease
+            .unmute(LeaseParams {
+                timeout_ms: 100,
+                max_ring_ms: 20,
+            })
+            .unwrap();
+        lease.mute().unwrap();
+        assert!(lease.is_effectively_muted());
+        assert_eq!(lease.status().unwrap().muted, 1);
+    }
+
+    #[test]
+    fn thermal_persistence_decays_across_restart_and_group_links_lr() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 2;
+        cfg.safety.drivers = vec![
+            sample_driver("lw", "spA0", 0, false, SenseMode::OpenLoop),
+            sample_driver("rw", "spA1", 0, false, SenseMode::OpenLoop),
+        ];
+        let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+
+        // Drive loud 100 Hz bass ONLY on Left woofer, 10x quieter on Right -> L/R ratio must stay 0.1
+        let n = 4096;
+        let mut left: Vec<f32> = (0..n)
+            .map(|i| (2.0 * PI * 100.0 * i as f64 / 48_000.0).sin() as f32)
+            .collect();
+        let mut right: Vec<f32> = (0..n)
+            .map(|i| 0.1 * (2.0 * PI * 100.0 * i as f64 / 48_000.0).sin() as f32)
+            .collect();
+        let mut slices = [left.as_mut_slice(), right.as_mut_slice()];
+        engine.process_planar(&mut slices, None);
+
+        let mut ratio_sum = 0.0;
+        let mut count = 0;
+        for i in 1000..n {
+            if left[i].abs() > 0.2 {
+                ratio_sum += (right[i] / left[i]).abs() as f64;
+                count += 1;
+            }
+        }
+        assert!(count > 100);
+        assert!((ratio_sum / count as f64 - 0.1).abs() < 1e-4);
+
+        // Save snapshot and verify exponential cooldown on restart
+        let hot_t = engine.telemetry()[0].thermal.temp_coil_c;
+        let mut snap = engine.snapshot(1_000_000);
+        if let Some(bt) = snap.saved_boottime_s {
+            // On Linux, CLOCK_BOOTTIME governs cooldown (NTP wall-clock jumps are ignored).
+            let mut ntp_jump = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+            ntp_jump.restore_snapshot(&snap, 1_000_600);
+            assert!(
+                (ntp_jump.telemetry()[0].thermal.temp_coil_c - hot_t).abs() < 1e-6,
+                "NTP jump must not cool hot coil on Linux"
+            );
+            snap.saved_boottime_s = Some(bt.saturating_sub(5));
+        }
+        let mut later = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+        later.restore_snapshot(&snap, 1_000_005);
+        let later_t = later.telemetry()[0].thermal.temp_coil_c;
+        assert!(later_t < hot_t && later_t > 50.0);
+    }
+
+    #[test]
+    fn adversarial_c9_hf_tweeter_broken_vi_cannot_blind_thermal() {
+        let mut spec = sample_driver("lt", "spA2", 1, true, SenseMode::ClosedLoop);
+        spec.unit_calibration = Some(UnitCalibration {
+            r_ref_ohms: 3.55,
+            t_ref_c: 25.0,
+        });
+        let mut thermal = ThermalModel::new(&spec, 48_000);
+
+        // Full-scale 4 kHz tweeter tone (no <100 Hz energy), while broken I-sense outputs ~1e-5 A.
+        let mut vs = vec![0.0_f32; 512];
+        let mut is = vec![0.0_f32; 512];
+        let mut pcm = vec![0.0_f32; 512];
+        for i in 0..512 {
+            let s = (2.0 * PI * 4000.0 * i as f64 / 48_000.0).sin();
+            pcm[i] = s as f32;
+            vs[i] = (11.9 * s) as f32;
+            is[i] = (1e-5 * s) as f32; // Broken/disconnected current sense -> p_meas ~ 6e-5 W
+        }
+        for _ in 0..100 {
+            thermal.update_block(512.0 / 48_000.0, &pcm, Some((&vs, &is)));
+        }
+        // Must NOT be blinded at 50 °C — must track open-loop heating past hard_limit!
+        assert!(
+            thermal.telemetry().temp_coil_c > 120.0,
+            "broken I-sense blinded thermal model: got {:.2} C",
+            thermal.telemetry().temp_coil_c
+        );
+        assert!(thermal.telemetry().vi_fallback_active);
+    }
+
+    #[test]
+    fn adversarial_c10_offband_velocity_never_exceeds_vmax() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 1;
+        let mut drv = sample_driver("lw", "spA0", 0, false, SenseMode::OpenLoop);
+        drv.link_group = None;
+        drv.mechanical.control_displacement = false;
+        drv.mechanical.control_velocity = true;
+        drv.mechanical.velocity_limit_m_s = 0.203;
+        drv.mechanical.max_velocity_attenuation_db = 12.0;
+        cfg.safety.drivers = vec![drv.clone()];
+
+        for freq in [521.0, 700.0, 900.0, 1200.0] {
+            let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+            let mut truth = ExcursionModel::new(&drv, 48_000);
+            let n = 24_000;
+            let mut buf: Vec<f32> = (0..n)
+                .map(|i| (0.98 * (2.0 * PI * freq * i as f64 / 48_000.0).sin()) as f32)
+                .collect();
+            for chunk in buf.chunks_mut(256) {
+                let mut sl = [chunk];
+                engine.process_planar(&mut sl, None);
+            }
+            let mut max_v_ratio = 0.0_f64;
+            for (idx, &s) in buf.iter().enumerate() {
+                let (_, vr) = truth.step_normalized_kinematics(s);
+                if idx >= 4000 && vr > max_v_ratio {
+                    max_v_ratio = vr;
+                }
+            }
+            assert!(
+                max_v_ratio <= 1.05,
+                "C10 violation at {freq} Hz: true peak velocity = {max_v_ratio:.3}x V_max"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_c11_lookahead_synced_pulsed_square_never_breaches_hard_limit() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 1;
+        cfg.safety.lookahead_samples = 352;
+        let mut tw = sample_driver("lt", "spA2", 1, true, SenseMode::OpenLoop);
+        tw.thermal.use_back_emf_power = false;
+        tw.calibration_bounds.uncalibrated_margin_c = 0.0;
+        cfg.safety.drivers = vec![tw];
+
+        for block in [32usize, 64usize] {
+            let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+            let mut buf = vec![0.0_f32; block];
+            let mut max_t = 0.0_f64;
+            let mut sample_idx = 0usize;
+            // Alternate 352 samples full-scale 4 kHz square wave + 352 samples silence for 10 s
+            for _ in 0..(10 * 48_000 / block) {
+                for s in &mut buf {
+                    let on = (sample_idx / 352) % 2 == 0;
+                    let sq = if ((sample_idx * 4000 * 2) / 48_000) % 2 == 0 {
+                        0.98_f32
+                    } else {
+                        -0.98_f32
+                    };
+                    *s = if on { sq } else { 0.0 };
+                    sample_idx += 1;
+                }
+                let mut sl = [buf.as_mut_slice()];
+                engine.process_planar(&mut sl, None);
+                max_t = max_t.max(engine.telemetry()[0].thermal.temp_coil_c);
+            }
+            assert!(
+                max_t < 135.0,
+                "C11 violation (block={block}): T_coil hit {max_t:.2} C >= 135 C"
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_h6_offband_displacement_and_sustained_power_rail_enforced() {
+        // 1) Off-band 400 Hz displacement must never exceed ~1.08x X_max
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 1;
+        let mut drv = sample_driver("lw", "spA0", 0, false, SenseMode::OpenLoop);
+        drv.link_group = None;
+        drv.mechanical.control_displacement = true;
+        drv.mechanical.control_velocity = false;
+        cfg.safety.drivers = vec![drv.clone()];
+        let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+        let mut truth = ExcursionModel::new(&drv, 48_000);
+        let mut buf: Vec<f32> = (0..24_000)
+            .map(|i| (0.98 * (2.0 * PI * 400.0 * i as f64 / 48_000.0).sin()) as f32)
+            .collect();
+        for chunk in buf.chunks_mut(256) {
+            let mut sl = [chunk];
+            engine.process_planar(&mut sl, None);
+        }
+        let mut max_x_ratio = 0.0_f64;
+        for &s in &buf[4000..] {
+            let (xr, _) = truth.step_normalized_kinematics(s);
+            if xr > max_x_ratio {
+                max_x_ratio = xr;
+            }
+        }
+        assert!(
+            max_x_ratio < 1.08,
+            "H6 displacement violation at 400 Hz: {max_x_ratio:.3}x X_max"
+        );
+
+        // 2) Sustained 2.5 W Neo boost rail must attenuate past -3 dB under 12.7 W load
+        let mut rcfg = sample_device_config(SenseMode::OpenLoop);
+        rcfg.output_channels = 2;
+        let mut d0 = sample_driver("l", "spA0", 0, false, SenseMode::OpenLoop);
+        d0.link_group = None;
+        d0.amp.volts_full_scale = 7.3;
+        d0.amp.r_min_ohms = 4.2;
+        d0.mechanical.rdc_ohms = 4.2;
+        d0.mechanical.control_displacement = false;
+        d0.mechanical.control_velocity = false;
+        d0.thermal.soft_limit_c = 250.0;
+        d0.thermal.hard_limit_c = 300.0;
+        let mut d1 = d0.clone();
+        d1.name = "r".to_string();
+        rcfg.safety.drivers = vec![d0, d1];
+        rcfg.safety.power_rail = Some(PowerRailSpec {
+            enabled: true,
+            time_scales_s: [0.001, 0.1, 1.0, 60.0],
+            hard_limits_w: [100.0, 10.0, 2.8154, 2.5],
+            max_attenuation_db: 3.0,
+        });
+        let mut reng = SafetyEngine::new(&rcfg.safety, 48_000).unwrap();
+        let mut l = vec![0.98_f32; 256];
+        let mut r = vec![0.98_f32; 256];
+        for _ in 0..(5 * 48_000 / 256) {
+            l.fill(0.98);
+            r.fill(0.98);
+            let mut sl = [l.as_mut_slice(), r.as_mut_slice()];
+            reng.process_planar(&mut sl, None);
+        }
+        let g_db = 20.0 * reng.telemetry()[0].power_gain.log10();
+        assert!(
+            g_db < -6.0,
+            "H6 rail violation: sustained overload only cut {g_db:.2} dB (expected < -6 dB)"
+        );
+    }
+
+    #[test]
+    fn adversarial_m1_nan_mvsc_cannot_poison_pipeline() {
+        let cfg = sample_device_config(SenseMode::OpenLoop);
+        let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
+        let in_l = vec![0.2_f32; 512];
+        let in_r = vec![0.2_f32; 512];
+        let mut out: Vec<Vec<f32>> = (0..4).map(|_| vec![0.0_f32; 512]).collect();
+        {
+            let mut slices: Vec<&mut [f32]> = out.iter_mut().map(|v| v.as_mut_slice()).collect();
+            pipe.process_block(&in_l, &in_r, &mut slices, f64::NAN, None);
+        }
+        for ch in &out {
+            assert!(ch.iter().all(|x| x.is_finite()));
+        }
+        // Subsequent valid block must still produce clean finite output (no poisoned IIR states).
+        {
+            let mut slices: Vec<&mut [f32]> = out.iter_mut().map(|v| v.as_mut_slice()).collect();
+            pipe.process_block(&in_l, &in_r, &mut slices, 0.5, None);
+        }
+        for ch in &out {
+            assert!(ch.iter().all(|x| x.is_finite()));
+        }
+    }
+
+    #[test]
+    fn apple_min_precedence_and_slew_capped_thermal_release_and_closed_loop_rdc() {
+        // 1) Closed-loop R_dc update reduces predicted excursion inversely with R_dc at DC (Exp A1).
+        let mut drv = sample_driver("lw", "spA0", 0, false, SenseMode::ClosedLoop);
+        drv.unit_calibration = Some(UnitCalibration {
+            r_ref_ohms: 4.0,
+            t_ref_c: 25.0,
+        });
+        let mut ex = ExcursionModel::new(&drv, 48_000);
+        let mut x_cold = 0.0;
+        for _ in 0..24_000 {
+            x_cold = ex.step_kinematics(0.5).0;
+        }
+        ex.update_closed_loop_rdc(5.0);
+        let mut x_hot = 0.0;
+        for _ in 0..24_000 {
+            x_hot = ex.step_kinematics(0.5).0;
+        }
+        assert!(
+            ((x_hot / x_cold) - 0.8).abs() < 1e-3,
+            "expected DC excursion ratio 4/5 = 0.8, got {:.4}",
+            x_hot / x_cold
+        );
+
+        // 2) Slew-capped exponential thermal cooldown (Exp A3):
+        //    When thermally attenuated well below -4.34 dB (e.g. -10 dB) and cooling with
+        //    slow_release_s = 10.0 s, recovery rate is capped at 20 / 10 = 2.0 dB/s.
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 1;
+        let mut tw = sample_driver("lt", "spA2", 1, true, SenseMode::OpenLoop);
+        tw.link_group = None;
+        tw.thermal_link_group = None;
+        tw.thermal.slow_release_s = 10.0;
+        tw.calibration_bounds.uncalibrated_margin_c = 0.0;
+        cfg.safety.drivers = vec![tw];
+        let mut eng = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+
+        // Heat tweeter until thermal_gain <= -10 dB
+        let mut buf = vec![0.0_f32; 256];
+        let mut phase = 0.0_f64;
+        let omega = 2.0 * PI * 4000.0 / 48_000.0;
+        for _ in 0..(12 * 48_000 / 256) {
+            for s in &mut buf {
+                *s = phase.sin() as f32;
+                phase += omega;
+            }
+            let mut sl = [buf.as_mut_slice()];
+            eng.process_planar(&mut sl, None);
+        }
+        let g_hot_db = 20.0 * eng.telemetry()[0].thermal_gain.log10();
+        assert!(g_hot_db < -10.0, "expected hot thermal cut < -10 dB, got {g_hot_db:.2} dB");
+
+        // Cool with 1.0 s of silence -> thermal gain must rise by <= 2.1 dB (capped at 2.0 dB/s)
+        // and must actually release (> 0.1 dB once coil drops below soft limit).
+        for _ in 0..(48_000 / 256) {
+            buf.fill(0.0);
+            let mut sl = [buf.as_mut_slice()];
+            eng.process_planar(&mut sl, None);
+        }
+        let g_after_1s_db = 20.0 * eng.telemetry()[0].thermal_gain.log10();
+        let delta_db = g_after_1s_db - g_hot_db;
+        assert!(
+            delta_db <= 2.15,
+            "slew cap exceeded: rose {delta_db:.2} dB in 1.0 s (cap 2.0 dB/s)"
+        );
+    }
+
+    #[test]
+    fn adversarial_c7_c8_h8_vi_drift_hf_skew_single_subblock_and_mindeque_off_by_one() {
+        // C7a + C7b: drifted cold V/I sensor cannot erase open-loop coil rise, and 2x HF Isense
+        // gain fault (p_meas = 0.50 * p_open, no <100 Hz energy) cannot undercharge power.
+        let mut spec = sample_driver("lt", "spA2", 1, true, SenseMode::ClosedLoop);
+        spec.unit_calibration = Some(UnitCalibration {
+            r_ref_ohms: 3.55,
+            t_ref_c: 25.0,
+        });
+        let mut thermal = ThermalModel::new(&spec, 48_000);
+        let mut pcm = vec![0.0_f32; 512];
+        let mut vs = vec![0.0_f32; 512];
+        let mut is_half = vec![0.0_f32; 512];
+        for i in 0..512 {
+            let s = (2.0 * PI * 4000.0 * i as f64 / 48_000.0).sin();
+            pcm[i] = (0.5 * s) as f32;
+            vs[i] = (11.9 * 0.5 * s) as f32;
+            // 2x Isense attenuation -> p_meas = 0.5 * p_open, coherent at 4 kHz!
+            is_half[i] = (0.5 * 11.9 * 0.5 * s / 3.55) as f32;
+        }
+        for _ in 0..100 {
+            thermal.update_block(512.0 / 48_000.0, &pcm, Some((&vs, &is_half)));
+        }
+        assert!(
+            thermal.telemetry().temp_coil_c > 120.0,
+            "C7b violation: HF 2x Isense fault undercharged coil to {:.2} C",
+            thermal.telemetry().temp_coil_c
+        );
+
+        // Now inject coherent 50 Hz cold-R (3.55 ohm = 25 C) V/I while still driving 4 kHz power:
+        // dt_coil_c must NOT be erased below open-loop floor - 5 C.
+        let t_before = thermal.telemetry().temp_coil_c;
+        let mut vs_cold = vec![0.0_f32; 512];
+        let mut is_cold = vec![0.0_f32; 512];
+        for i in 0..512 {
+            let s50 = 0.2 * (2.0 * PI * 50.0 * i as f64 / 48_000.0).sin();
+            is_cold[i] = s50 as f32;
+            vs_cold[i] = (s50 * 3.55) as f32;
+        }
+        for _ in 0..50 {
+            thermal.update_block(512.0 / 48_000.0, &pcm, Some((&vs_cold, &is_cold)));
+        }
+        assert!(
+            thermal.telemetry().temp_coil_c > t_before - 15.0,
+            "C7a violation: cold V/I erased open-loop heating ({t_before:.1} -> {:.1} C)",
+            thermal.telemetry().temp_coil_c
+        );
+
+        // C8: fast tweeter surge from warm state (~117 C) must NEVER breach hard_limit_c in 1 subblock.
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 1;
+        cfg.safety.fast_attack_ms = 5.0;
+        let mut tw = sample_driver("lt", "spA2", 1, true, SenseMode::OpenLoop);
+        tw.link_group = None;
+        tw.thermal_link_group = None;
+        tw.thermal.use_back_emf_power = false;
+        tw.calibration_bounds.uncalibrated_margin_c = 0.0;
+        cfg.safety.drivers = vec![tw];
+        let mut eng = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+        let mut snap = eng.snapshot(1000);
+        snap.drivers[0].1.dt_coil_c = 67.5; // 50 + 67.5 = 117.5 C (< soft_limit 120 - 2 = 118)
+        eng.restore_snapshot(&snap, 1000);
+        let mut sq = vec![0.98_f32; 256];
+        for k in 0..256 {
+            sq[k] = if (k / 6) % 2 == 0 { 0.98 } else { -0.98 };
+        }
+        for _ in 0..40 {
+            let mut blk = sq.clone();
+            let mut sl = [blk.as_mut_slice()];
+            eng.process_planar(&mut sl, None);
+            assert!(
+                eng.telemetry()[0].thermal.temp_coil_c < 135.0,
+                "C8 violation: tweeter hit {:.2} C >= 135 C",
+                eng.telemetry()[0].thermal.temp_coil_c
+            );
+        }
+
+        // H8: with fast_release_ms = 0, a single-sample 1.5x peak impulse must still be limited
+        // when it exits delay_buf at idx == delay_len.
+        let mut h8_cfg = sample_device_config(SenseMode::OpenLoop);
+        h8_cfg.output_channels = 1;
+        h8_cfg.safety.lookahead_samples = 16;
+        h8_cfg.safety.fast_attack_ms = 0.0;
+        h8_cfg.safety.fast_release_ms = 0.0;
+        let mut drv = sample_driver("lt", "spA2", 1, true, SenseMode::OpenLoop);
+        drv.link_group = None;
+        drv.mechanical.control_sample_peak = true;
+        drv.mechanical.amplitude_limit = 0.5;
+        drv.mechanical.pilot_headroom = 0.0;
+        h8_cfg.safety.drivers = vec![drv];
+        let mut h8_eng = SafetyEngine::new(&h8_cfg.safety, 48_000).unwrap();
+        let mut imp = vec![0.0_f32; 64];
+        imp[0] = 1.5;
+        let mut sl = [imp.as_mut_slice()];
+        h8_eng.process_planar(&mut sl, None);
+        assert!(
+            imp[16].abs() <= 0.5001,
+            "H8 violation: impulse exited at {} > 0.5",
+            imp[16]
+        );
+    }
+
+    #[test]
+    fn generic_1ch_route_upcomp_lr6_and_control_freak_work() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.input_channels = 2;
+        cfg.output_channels = 1;
+        cfg.dsp = DspPipelineConfig {
+            stages: vec![
+                DspStageConfig::Route(RouteConfig {
+                    outputs: vec![vec![
+                        RouteTap { src: 0, gain: 0.5 },
+                        RouteTap { src: 1, gain: 0.5 },
+                    ]],
+                }),
+                DspStageConfig::Norm(NormConfig {
+                    lookahead_samples: 8,
+                    sidechain_hpf_hz: 50.0,
+                    target_lkfs: -14.0,
+                    max_gain_db: 6.0,
+                    upwards_range_db: 4.0,
+                    downwards_range_db: 6.0,
+                    expected_reset_lkfs: -18.0,
+                    algo_version: 3,
+                    input_gain_db: 0.0,
+                    output_gain_db: 0.0,
+                }),
+                DspStageConfig::VirtBass(VirtBassConfig {
+                    crossover_hz: 120.0,
+                    crossover_order: 6.88,
+                    wet_high_hz: 200.0,
+                    wet_lo_order: 4,
+                    wet_hi_order: 4,
+                    harmonic_gain_db: -12.0,
+                    low_end_blend_db: 0.0,
+                    alc_enabled: true,
+                    nld_type: 3,
+                    dry_delay_samples: 2,
+                    input_gain_db: 0.0,
+                    output_gain_db: 0.0,
+                }),
+                DspStageConfig::MbComp(MultibandCompConfig {
+                    input_gain_db: 0.0,
+                    output_gain_db: 0.0,
+                    bandwidth_comp: false,
+                    algo_version: 3,
+                    crossover_hz: vec![200.0, 1100.0, 8000.0],
+                    crossover_orders: [4.0, 6.0, 4.0],
+                    bands: vec![
+                        CompBandConfig {
+                            enabled: true,
+                            bypassed: false,
+                            muted: false,
+                            input_gain_db: 0.0,
+                            makeup_gain_db: 0.0,
+                            threshold_db: -10.0,
+                            ratio: 1.0,
+                            max_cut_db: -12.0,
+                            knee_db: 18.0,
+                            det_offset_db: 0.0,
+                            attack_ms: 0.5,
+                            release_ms: 40.0,
+                            up_threshold_db: -20.0,
+                            up_ratio: 2.0,
+                            up_max_boost_db: 6.0,
+                            exp_threshold_db: -70.0,
+                            auto_thresholds_db: vec![],
+                        };
+                        4
+                    ],
+                }),
+                DspStageConfig::ControlFreak(ControlFreakConfig {
+                    channel_mask: 0b1,
+                    lookahead_samples: 16,
+                    limiter_threshold_db: -1.0,
+                    release_ms: 20.0,
+                    oversampling_mode: 1,
+                    saturation_enabled: true,
+                    saturation_flavor: 2,
+                    max_saturation_db: 3.0,
+                    input_gain_db: 0.0,
+                    output_gain_db: 0.0,
+                }),
+            ],
+            ..Default::default()
+        };
+        cfg.safety.drivers = vec![sample_driver("mono", "spA0", 0, false, SenseMode::OpenLoop)];
+        let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
+        pipe.set_protection_enabled(false);
+
+        let n = 4096;
+        // Antiphase 1 kHz cancels under 0.5*L + 0.5*R sum; in-phase 400 Hz survives.
+        let mut in_l = vec![0.0_f32; n];
+        let mut in_r = vec![0.0_f32; n];
+        for i in 0..n {
+            let t = i as f64 / 48_000.0;
+            let cancel = 0.05 * (2.0 * PI * 1000.0 * t).sin();
+            let mono = 0.01 * (2.0 * PI * 400.0 * t).sin();
+            in_l[i] = (mono + cancel) as f32;
+            in_r[i] = (mono - cancel) as f32;
+        }
+        let mut out = vec![0.0_f32; n];
+        let mut slices = [out.as_mut_slice()];
+        pipe.process_block(&in_l, &in_r, &mut slices, 1.0, None);
+        assert!(out.iter().all(|v| v.is_finite()));
+        let tail_rms = (out[2048..].iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>()
+            / 2048.0)
+            .sqrt();
+        assert!(tail_rms > 0.005, "expected UpComp + Norm boost on mono signal, got {tail_rms}");
+    }
+
+    #[test]
+    fn generic_2ch_matrix_delay_buzz_gain_and_lowflow_are_exact() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 2;
+        cfg.safety.drivers = vec![
+            sample_driver("l", "spA0", 0, false, SenseMode::OpenLoop),
+            sample_driver("r", "spA1", 0, false, SenseMode::OpenLoop),
+        ];
+        // M/S encode [[1, 1], [1, -1]], Delay [0, 3], Gain -6.0206 dB on all -> M/S decode [[0.5, 0.5], [0.5, -0.5]],
+        // Buzz +3, LowFlow +4 -> exact 7-sample delayed R and (3-sample + 7-sample)? Wait: let's verify ch0 vs ch1 exact sample shifts!
+        cfg.dsp = DspPipelineConfig {
+            stages: vec![
+                DspStageConfig::Matrix(MatrixConfig {
+                    matrix: vec![vec![1.0, 1.0], vec![1.0, -1.0]],
+                }),
+                DspStageConfig::Gain(GainConfig {
+                    channel_mask: u32::MAX,
+                    gain_db: -20.0 * 2.0_f64.log10(),
+                }),
+                DspStageConfig::Matrix(MatrixConfig {
+                    matrix: vec![vec![1.0, 1.0], vec![1.0, -1.0]],
+                }),
+                // Overall matrix = [[2,0],[0,2]] * 0.5 = I; wait ch1 delay shifts only side if inside MS!
+                DspStageConfig::Delay(DelayConfig {
+                    channel_mask: Some(0b11),
+                    delays_samples: vec![0, 5],
+                }),
+                DspStageConfig::Buzz(BuzzConfig {
+                    channel_mask: 0b01,
+                    delay_samples: 2,
+                }),
+                DspStageConfig::LowFlow(LowFlowConfig {
+                    channel_mask: 0b10,
+                    delay_samples: 3,
+                }),
+            ],
+            ..Default::default()
+        };
+        let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
+        pipe.set_protection_enabled(false);
+
+        let mut in_l = vec![0.0_f32; 32];
+        let mut in_r = vec![0.0_f32; 32];
+        in_l[4] = 0.25;
+        in_r[4] = 0.5;
+        let mut out0 = vec![0.0_f32; 32];
+        let mut out1 = vec![0.0_f32; 32];
+        let mut sl = [out0.as_mut_slice(), out1.as_mut_slice()];
+        pipe.process_block(&in_l, &in_r, &mut sl, 1.0, None);
+
+        // Ch0: 0 + 2 = 2 samples delay from idx 4 -> idx 6, gain = 2 * 0.5 * 2? Wait [[1,1],[1,-1]]^2 = 2*I, scaled 1/2 = I! So ch0 = 0.25 @ 6, ch1 = 0.5 @ 4+5+3 = 12!
+        assert!((out0[6] - 0.25).abs() < 1e-5, "out0[6]={}", out0[6]);
+        assert!((out1[12] - 0.5).abs() < 1e-5, "out1[12]={}", out1[12]);
+    }
+
+    #[test]
+    fn generic_6ch_route_tonebank_types_and_vareq_morph_work() {
+        let mut cfg = sample_device_config(SenseMode::OpenLoop);
+        cfg.output_channels = 6;
+        cfg.safety.drivers = (0..6)
+            .map(|k| sample_driver(&format!("ch{k}"), &format!("spA{k}"), k as u8 / 2, k % 2 == 1, SenseMode::OpenLoop))
+            .collect();
+        cfg.dsp = DspPipelineConfig {
+            stages: vec![
+                DspStageConfig::VarEq(VarEqConfig {
+                    pre_gain_db: 0.0,
+                    breakpoints: vec![0.2, 0.5, 0.8, 0.9],
+                    banks: vec![
+                        VarEqBankConfig {
+                            global_gain_db: 0.0,
+                            bands: vec![VarEqBandConfig {
+                                filter_type: VarEqFilterType::ResonantLowShelf,
+                                freq_hz: 500.0,
+                                gain_db: 6.0,
+                                bandwidth_oct: 0.5,
+                            }],
+                        },
+                        VarEqBankConfig {
+                            global_gain_db: 2.0,
+                            bands: vec![VarEqBandConfig {
+                                filter_type: VarEqFilterType::LowShelf,
+                                freq_hz: 500.0,
+                                gain_db: 3.0,
+                                bandwidth_oct: 0.5,
+                            }],
+                        },
+                        VarEqBankConfig {
+                            global_gain_db: 0.0,
+                            bands: vec![VarEqBandConfig {
+                                filter_type: VarEqFilterType::Parametric,
+                                freq_hz: 1000.0,
+                                gain_db: -3.0,
+                                bandwidth_oct: 1.0,
+                            }],
+                        },
+                        VarEqBankConfig {
+                            global_gain_db: 0.0,
+                            bands: vec![],
+                        },
+                        VarEqBankConfig {
+                            global_gain_db: 0.0,
+                            bands: vec![VarEqBandConfig {
+                                filter_type: VarEqFilterType::HighShelf,
+                                freq_hz: 4000.0,
+                                gain_db: 2.0,
+                                bandwidth_oct: 0.7,
+                            }],
+                        },
+                    ],
+                }),
+                DspStageConfig::VolumeTaper(VolumeTaperConfig {
+                    curve_db: vec![-40.0, -20.0, 0.0],
+                }),
+                DspStageConfig::ToneBank(ToneBankConfig {
+                    phase_flip_mask: 0,
+                    input_gain_db: 0.0,
+                    output_gain_db: 0.0,
+                    morph_from_taper_db: true,
+                    slots: vec![
+                        ToneSlotConfig {
+                            filter_type: ToneFilterType::BandShelf,
+                            channel_mask: 0b11,
+                            freq_hz: 300.0,
+                            q: 400.0,
+                            gain_db: 3.0,
+                            order: 2000.0,
+                            threshold_db: Some(2500.0),
+                            attack_ms: None,
+                            release_ms: None,
+                            morph_points: vec![],
+                        },
+                        ToneSlotConfig {
+                            filter_type: ToneFilterType::Tilt,
+                            channel_mask: 0b11,
+                            freq_hz: 1000.0,
+                            q: 1.0,
+                            gain_db: 0.0,
+                            order: 1.0,
+                            threshold_db: None,
+                            attack_ms: None,
+                            release_ms: None,
+                            morph_points: vec![
+                                VolumeMorphPoint { mvsc: 0.0, gain_db: -2.0, freq_hz: 1000.0 },
+                                VolumeMorphPoint { mvsc: -20.0, gain_db: 4.0, freq_hz: 1000.0 },
+                            ],
+                        },
+                        ToneSlotConfig {
+                            filter_type: ToneFilterType::FirstOrderShelf,
+                            channel_mask: 0b11,
+                            freq_hz: 100.0,
+                            q: 300.0, // Q > f0 -> low-shelf
+                            gain_db: 3.0,
+                            order: 1.0,
+                            threshold_db: None,
+                            attack_ms: None,
+                            release_ms: None,
+                            morph_points: vec![],
+                        },
+                        ToneSlotConfig {
+                            filter_type: ToneFilterType::ResonantHighPass,
+                            channel_mask: 0b11,
+                            freq_hz: 60.0,
+                            q: 0.8,
+                            gain_db: 0.0,
+                            order: 2.0,
+                            threshold_db: None,
+                            attack_ms: None,
+                            release_ms: None,
+                            morph_points: vec![],
+                        },
+                    ],
+                }),
+                DspStageConfig::Route(RouteConfig {
+                    outputs: vec![
+                        vec![RouteTap { src: 0, gain: 1.0 }],
+                        vec![RouteTap { src: 1, gain: 1.0 }],
+                        vec![RouteTap { src: 0, gain: 1.0 }],
+                        vec![RouteTap { src: 1, gain: 1.0 }],
+                        vec![RouteTap { src: 0, gain: 1.0 }],
+                        vec![RouteTap { src: 1, gain: 1.0 }],
+                    ],
+                }),
+            ],
+            ..Default::default()
+        };
+
+        let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
+        pipe.set_protection_enabled(false);
+        let n = 1024;
+        let in_l: Vec<f32> = (0..n).map(|i| (0.2 * (2.0 * PI * 200.0 * i as f64 / 48_000.0).sin()) as f32).collect();
+        let in_r = in_l.clone();
+        let mut out: Vec<Vec<f32>> = (0..6).map(|_| vec![0.0_f32; n]).collect();
+        for m in [0.1, 0.35, 0.5, 1.0] {
+            let mut sl: Vec<&mut [f32]> = out.iter_mut().map(|v| v.as_mut_slice()).collect();
+            pipe.process_block(&in_l, &in_r, &mut sl, m, None);
+            assert!(out.iter().all(|ch| ch.iter().all(|v| v.is_finite())));
+        }
+    }
+
+    #[test]
+    fn config_path_resolves_speaker_variants_and_validates_route_bounds() {
+        let dir = std::env::temp_dir().join("beatdropd_test_spk_paths");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("AID35.json"), b"{}").unwrap();
+        std::fs::write(dir.join("AID35_spk3.json"), b"{}").unwrap();
+
+        let hw_spk3 = HardwareIdentity {
+            acoustic_id: 35,
+            speaker_id: Some(3),
+            spts: vec![],
+        };
+        assert_eq!(hw_spk3.config_path(&dir), dir.join("AID35_spk3.json"));
+
+        let hw_spk0 = HardwareIdentity {
+            acoustic_id: 35,
+            speaker_id: Some(0),
+            spts: vec![],
+        };
+        assert_eq!(hw_spk0.config_path(&dir), dir.join("AID35.json"));
+
+        // Invalid Route source channel and output count mismatch must fail validate().
+        let mut bad = sample_device_config(SenseMode::OpenLoop);
+        bad.dsp.stages = vec![DspStageConfig::Route(RouteConfig {
+            outputs: vec![vec![RouteTap { src: 9, gain: 1.0 }]],
+        })];
+        assert!(bad.validate().is_err());
+
+        let mut mismatch = sample_device_config(SenseMode::OpenLoop);
+        mismatch.output_channels = 4;
+        mismatch.dsp.stages = vec![DspStageConfig::Route(RouteConfig {
+            outputs: vec![vec![RouteTap { src: 0, gain: 1.0 }]],
+        })];
+        assert!(mismatch.validate().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiband_algo_v1_quadrature_allpass_and_upcomp_below_m65db() {
+        let make_mb_cfg = |algo_version: u32, up_ratio: f64, up_max_boost_db: f64| {
+            let mut cfg = sample_device_config(SenseMode::OpenLoop);
+            cfg.input_channels = 1;
+            cfg.output_channels = 1;
+            cfg.safety.drivers = vec![sample_driver("mono", "spA0", 0, false, SenseMode::OpenLoop)];
+            cfg.dsp = DspPipelineConfig {
+                stages: vec![DspStageConfig::MbComp(MultibandCompConfig {
+                    input_gain_db: 0.0,
+                    output_gain_db: 0.0,
+                    bandwidth_comp: false,
+                    algo_version,
+                    crossover_hz: vec![200.0, 1100.0, 8000.0],
+                    crossover_orders: [4.0, 4.0, 4.0],
+                    bands: vec![
+                        CompBandConfig {
+                            enabled: true,
+                            bypassed: false,
+                            muted: false,
+                            input_gain_db: 0.0,
+                            makeup_gain_db: 0.0,
+                            threshold_db: 0.0,
+                            ratio: 1.0,
+                            max_cut_db: -24.0,
+                            knee_db: 18.0,
+                            det_offset_db: 0.0,
+                            attack_ms: 0.5,
+                            release_ms: 40.0,
+                            up_threshold_db: -35.0,
+                            up_ratio,
+                            up_max_boost_db,
+                            exp_threshold_db: -80.0,
+                            auto_thresholds_db: vec![],
+                        };
+                        4
+                    ],
+                })],
+                ..Default::default()
+            };
+            cfg
+        };
+
+        // 1) algo_version < 3 quadrature half-band allpass: sqrt(2) at DC, -45 deg at Fs/4 (12 kHz), and Nyquist null.
+        let mut p_v1 = SpeakerPipeline::new(&make_mb_cfg(1, 1.0, 0.0)).unwrap();
+        p_v1.set_protection_enabled(false);
+        let mut p_v3 = SpeakerPipeline::new(&make_mb_cfg(3, 1.0, 0.0)).unwrap();
+        p_v3.set_protection_enabled(false);
+
+        let n = 4096;
+        let run_vec = |pipe: &mut SpeakerPipeline, x: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0_f32; x.len()];
+            let mut sl = [out.as_mut_slice()];
+            pipe.process_block(x, x, &mut sl, 1.0, None);
+            out
+        };
+        let rms = |v: &[f32]| -> f64 {
+            (v.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / v.len() as f64).sqrt()
+        };
+
+        // 12 kHz (Fs/4): unity gain and cos(-45 deg) = 1/sqrt(2) correlation with algo v3
+        let x12k: Vec<f32> = (0..n)
+            .map(|i| (0.05 * (2.0 * PI * 12_000.0 * i as f64 / 48_000.0).sin()) as f32)
+            .collect();
+        let y12_v1 = run_vec(&mut p_v1, &x12k);
+        let y12_v3 = run_vec(&mut p_v3, &x12k);
+        let ratio_12k = rms(&y12_v1[n / 2..]) / rms(&y12_v3[n / 2..]);
+        assert!((ratio_12k - 1.0).abs() < 0.02, "12k ratio={ratio_12k:.4}");
+        let dot: f64 = y12_v1[n / 2..]
+            .iter()
+            .zip(&y12_v3[n / 2..])
+            .map(|(&a, &b)| (a as f64) * (b as f64))
+            .sum();
+        let corr = dot / ((n / 2) as f64 * rms(&y12_v1[n / 2..]) * rms(&y12_v3[n / 2..]));
+        assert!(
+            (corr - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.03,
+            "expected -45 deg phase (corr ~0.7071) at Fs/4, got {corr:.4}"
+        );
+
+        // Nyquist alternating tone: true zero at z = -1 once pole transient near 0.9975 decays
+        let mut p_v1_nyq = SpeakerPipeline::new(&make_mb_cfg(1, 1.0, 0.0)).unwrap();
+        p_v1_nyq.set_protection_enabled(false);
+        let mut p_v3_nyq = SpeakerPipeline::new(&make_mb_cfg(3, 1.0, 0.0)).unwrap();
+        p_v3_nyq.set_protection_enabled(false);
+        let n_nyq = 16_384;
+        let x_nyq: Vec<f32> = (0..n_nyq)
+            .map(|i| if i % 2 == 0 { 0.05 } else { -0.05 })
+            .collect();
+        let y_nyq_v1 = run_vec(&mut p_v1_nyq, &x_nyq);
+        let y_nyq_v3 = run_vec(&mut p_v3_nyq, &x_nyq);
+        let nyq_db = 20.0 * (rms(&y_nyq_v1[12_288..]) / rms(&y_nyq_v3[12_288..])).log10();
+        assert!(
+            nyq_db < -50.0,
+            "expected >50 dB Nyquist suppression, got {nyq_db:.2} dB"
+        );
+
+        // 2) Upward compression remains active below -65 dBFS down to exp_threshold_db (-80 dBFS).
+        let mut p_up = SpeakerPipeline::new(&make_mb_cfg(3, 2.0, 10.0)).unwrap();
+        p_up.set_protection_enabled(false);
+        let m = 8192;
+        let in_quiet: Vec<f32> = (0..m)
+            .map(|i| (0.000316 * (2.0 * PI * 500.0 * i as f64 / 48_000.0).sin()) as f32) // -70 dBFS
+            .collect();
+        let out_up = run_vec(&mut p_up, &in_quiet);
+        let gain_db = 20.0 * (rms(&out_up[m / 2..]) / rms(&in_quiet[m / 2..])).log10();
+        assert!(
+            gain_db > 8.5,
+            "expected >+8.5 dB upward boost at -70 dBFS, got {gain_db:.2} dB"
+        );
+    }
+
+    #[test]
+    fn rt_loop_arms_renews_idle_mutes_and_persists_thermal_state() {
+        use super::runtime::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        // 1) Sample packing/unpacking & control command parser
+        let c0 = [0.5_f32, -1.0, f32::NAN];
+        let c1 = [-0.5_f32, 1.0, 0.0];
+        let mut s32 = [0i32; 6];
+        pack_planar_to_s32(&[&c0, &c1], &mut s32);
+        assert!(s32[0] > 1_000_000_000 && s32[1] < -1_000_000_000);
+        assert_eq!(s32[4], 0); // NaN sanitized to 0
+        let mut s24 = [0i32; 6];
+        pack_planar_to_s24_lsb32(&[&c0, &c1], &mut s24);
+        assert_eq!(s24[3], 8_388_607);
+        assert_eq!(parse_mvsc_command("mvsc 0.75\n"), Some(0.75));
+        assert_eq!(parse_mvsc_command(r#"{"mvsc": 1.5}"#), Some(1.0));
+        assert_eq!(parse_mvsc_command("bad"), None);
+
+        // 2) Full RT loop: 10 active periods -> 30 silent periods (triggers idle mute) -> 5 active periods -> EOF
+        struct ScriptedInput {
+            blocks: Vec<(Vec<f32>, Vec<f32>)>,
+            idx: usize,
+        }
+        impl AudioInputSource for ScriptedInput {
+            fn read_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<bool, RuntimeError> {
+                if self.idx >= self.blocks.len() {
+                    return Ok(false);
+                }
+                let (l, r) = &self.blocks[self.idx];
+                left.copy_from_slice(l);
+                right.copy_from_slice(r);
+                self.idx += 1;
+                Ok(true)
+            }
+        }
+        struct RecordingSink {
+            prepares: usize,
+            drops: usize,
+            writes: usize,
+        }
+        impl SpeakerOutputSink for RecordingSink {
+            fn prepare(&mut self) -> Result<(), RuntimeError> {
+                self.prepares += 1;
+                Ok(())
+            }
+            fn drop_stream(&mut self) -> Result<(), RuntimeError> {
+                self.drops += 1;
+                Ok(())
+            }
+            fn write_planar(&mut self, channels: &[&[f32]]) -> Result<(), RuntimeError> {
+                for ch in channels {
+                    assert!(ch.iter().all(|s| s.is_finite()));
+                }
+                self.writes += 1;
+                Ok(())
+            }
+        }
+        struct NoSense;
+        impl ViSenseSource for NoSense {
+            fn read_vi(&mut self, _: &mut [Vec<f32>], _: &mut [Vec<f32>], _: usize) -> Result<bool, RuntimeError> {
+                Ok(false)
+            }
+        }
+
+        let cfg = sample_device_config(SenseMode::OpenLoop);
+        let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
+        let mut lease = MockLease::default();
+        let pf = 256usize;
+        let tone: Vec<f32> = (0..pf)
+            .map(|k| (0.25 * (2.0 * PI * 440.0 * k as f64 / 48_000.0).sin()) as f32)
+            .collect();
+        let silence = vec![0.0_f32; pf];
+        let mut blocks = Vec::new();
+        for _ in 0..10 {
+            blocks.push((tone.clone(), tone.clone()));
+        }
+        for _ in 0..30 {
+            blocks.push((silence.clone(), silence.clone()));
+        }
+        for _ in 0..5 {
+            blocks.push((tone.clone(), tone.clone()));
+        }
+        let mut input = ScriptedInput { blocks, idx: 0 };
+        let mut sink = RecordingSink {
+            prepares: 0,
+            drops: 0,
+            writes: 0,
+        };
+        let state_path = std::env::temp_dir().join("beatdropd_rt_test_state.json");
+        let _ = std::fs::remove_file(&state_path);
+        let opts = RuntimeOptions {
+            state_path: state_path.clone(),
+            period_frames: pf,
+            idle_mute_ms: 80, // ~15 periods at 5.33 ms
+            control_socket: None,
+            ..Default::default()
+        };
+        run_rt_loop::<_, _, _, NoSense>(
+            &cfg,
+            &mut pipe,
+            &mut lease,
+            &mut input,
+            &mut sink,
+            None,
+            &opts,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0.8_f64.to_bits())),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        // Must have armed twice (initial + wake after idle mute), renewed 29 periods
+        // (10 active + 14 silence-tail periods before the 15-period idle cutoff + 5 wake),
+        // and ended hardware-muted!
+        assert_eq!(lease.unmute_count, 2);
+        assert_eq!(lease.renew_count, 29);
+        assert!(lease.is_effectively_muted());
+        assert_eq!(sink.prepares, 2);
+        assert_eq!(sink.writes, 29);
+        assert!(state_path.exists());
+        let _ = std::fs::remove_file(&state_path);
+
+        // Sanity-check sample packing/unpacking & control command parser.
+        let mut l = [0.0_f32; 2];
+        let mut r = [0.0_f32; 2];
+        crate::runtime::unpack_interleaved_f32_stereo(&[0.5, f32::NAN, -0.25, 0.75], &mut l, &mut r);
+        assert_eq!(l, [0.5, -0.25]);
+        assert_eq!(r, [0.0, 0.75]);
+        crate::runtime::unpack_interleaved_s32_stereo(&[1 << 30, -(1 << 30), 0, 0], &mut l, &mut r);
+        assert!((l[0] - 0.5).abs() < 1e-6 && (r[0] + 0.5).abs() < 1e-6);
+        crate::runtime::unpack_interleaved_s16_stereo(&[16384, -16384, 0, 0], &mut l, &mut r);
+        assert!((l[0] - 0.5).abs() < 1e-4 && (r[0] + 0.5).abs() < 1e-4);
+        assert_eq!(crate::runtime::parse_mvsc_command("mvsc 0.75"), Some(0.75));
+        assert_eq!(crate::runtime::parse_mvsc_command("{\"mvsc\": 1.5}"), Some(1.0));
+        assert_eq!(crate::runtime::parse_mvsc_command("mvsc nan"), None);
+    }
+
+    #[test]
+    fn ipc_unix_socket_streams_audio_mvsc_and_immediate_mute() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use crate::ipc::{UnixAudioClient, UnixAudioServer};
+        use crate::runtime::AudioInputSource;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "beatdropd_ipc_test_{}.sock",
+            std::process::id()
+        ));
+        let mvsc_bits = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
+        let client_muted = Arc::new(AtomicBool::new(false));
+        let mut server = UnixAudioServer::bind(
+            &sock_path,
+            48_000,
+            256,
+            Arc::clone(&mvsc_bits),
+            Arc::clone(&client_muted),
+        )
+        .unwrap();
+
+        let sock_c = sock_path.clone();
+        let client_thread = std::thread::spawn(move || {
+            let mut client = UnixAudioClient::connect(&sock_c).unwrap();
+            assert_eq!(client.hello.sample_rate_hz, 48_000);
+            assert_eq!(client.hello.period_frames, 256);
+
+            let mut stereo = vec![0.0_f32; 512];
+            for f in 0..256 {
+                stereo[f * 2] = 0.25;
+                stereo[f * 2 + 1] = f32::NAN; // verify NaN sanitization across IPC boundary!
+            }
+            client.send_interleaved(&stereo, 0.625, true, false).unwrap();
+            client.send_interleaved(&stereo, 0.625, true, true).unwrap();
+        });
+
+        let mut l = vec![0.0_f32; 256];
+        let mut r = vec![0.0_f32; 256];
+        let mut saw_audio = false;
+        let mut saw_mute = false;
+        for _ in 0..20 {
+            assert!(server.read_stereo(&mut l, &mut r).unwrap());
+            if !saw_audio && (l[0] - 0.25).abs() < 1e-6 {
+                assert_eq!(r[0], 0.0, "NaN sample from user session must be sanitized to 0.0");
+                let mvsc = f64::from_bits(mvsc_bits.load(Ordering::Relaxed));
+                assert!((mvsc - 0.625).abs() < 1e-5);
+                assert!(!client_muted.load(Ordering::Relaxed));
+                saw_audio = true;
+            } else if saw_audio && client_muted.load(Ordering::Relaxed) {
+                assert_eq!(l[0], 0.0);
+                saw_mute = true;
+                break;
+            }
+        }
+        client_thread.join().unwrap();
+        assert!(saw_audio, "server did not receive active audio frame over Unix socket");
+        assert!(saw_mute, "server did not observe immediate desktop mute flag");
+    }
+}

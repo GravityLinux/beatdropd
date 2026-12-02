@@ -1,0 +1,2 @@
+# Trigger beatdropd.service when an Apple Silicon macaudio sound card appears
+ACTION=="add|change", SUBSYSTEM=="sound", KERNEL=="controlC*", ATTRS{driver}=="snd-soc-macaudio", TAG+="systemd", ENV{SYSTEMD_WANTS}="beatdropd.service"
