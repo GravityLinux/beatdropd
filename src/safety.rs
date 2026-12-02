@@ -820,6 +820,22 @@ impl SafetyEngine {
         self.power_rail.update(actual_total_w, dt_s);
     }
 
+    /// Advance thermal and power-rail cooldown during muted/idle periods by an explicit
+    /// monotonic wall-clock `dt_s` (never faster than real time, even under IPC packet floods).
+    pub fn cooldown_idle(&mut self, dt_s: f64) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let dt = dt_s.min(1.0);
+        for ch in &mut self.channels {
+            ch.thermal.update_block_with_power(dt, 0.0, None);
+            ch.excursion.reset_cold_rdc();
+            ch.la_post_excursion.reset_cold_rdc();
+            ch.audio_post_excursion.reset_cold_rdc();
+        }
+        self.power_rail.update(0.0, dt);
+    }
+
     #[allow(dead_code)]
     pub fn telemetry(&self) -> Vec<ChannelTelemetry> {
         self.channels

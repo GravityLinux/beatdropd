@@ -280,6 +280,9 @@ where
     let mut mixer_initialized = false;
     let wants_sense = sense.is_some();
     let mut silent_periods: u64 = 0;
+    let period_dur = Duration::from_secs_f64((period as f64) / (sample_rate as f64));
+    let mut last_muted_tick = Instant::now();
+    let mut next_idle_deadline = Instant::now();
     let mut last_persist = Instant::now();
     let mut loop_result: Result<(), RuntimeError> = Ok(());
 
@@ -321,18 +324,33 @@ where
         let explicitly_muted = client_muted.load(Ordering::Relaxed);
 
         // Idle or desktop-mute auto-cutoff: drop PCM & hardware-mute amps immediately on
-        // desktop mute or after prolonged silence, while still stepping thermal cooldown.
+        // desktop mute or after prolonged silence. Thermal/rail cooldown advances strictly
+        // by CLOCK_MONOTONIC elapsed time (never faster than real time even under IPC floods).
         if explicitly_muted || silent_periods >= idle_periods_limit {
             if armed {
                 let _ = output.drop_stream();
                 let _ = lease.mute();
                 armed = false;
+                last_muted_tick = Instant::now();
+                next_idle_deadline = last_muted_tick + period_dur;
                 info!(explicitly_muted, "hardware-muted speakers");
             }
-            let mut out_slices: Vec<&mut [f32]> =
-                out_planar.iter_mut().map(|v| v.as_mut_slice()).collect();
-            pipeline.process_block(&in_l, &in_r, &mut out_slices, mvsc, None);
+            let now = Instant::now();
+            if now < next_idle_deadline {
+                thread::sleep(next_idle_deadline.saturating_duration_since(now));
+            }
+            let after = Instant::now();
+            let real_dt_s = after.saturating_duration_since(last_muted_tick).as_secs_f64();
+            last_muted_tick = after;
+            next_idle_deadline = if after > next_idle_deadline + period_dur * 2 {
+                after + period_dur
+            } else {
+                next_idle_deadline + period_dur
+            };
+            pipeline.safety_mut().cooldown_idle(real_dt_s);
         } else {
+            last_muted_tick = Instant::now();
+            next_idle_deadline = last_muted_tick + period_dur;
             if !armed {
                 if let Err(e) = check_fatal_faults(lease) {
                     loop_result = Err(e);

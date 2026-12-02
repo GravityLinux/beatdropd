@@ -243,6 +243,17 @@ impl UnixAudioServer {
 
     fn try_accept(&mut self) {
         while let Ok((mut stream, _)) = self.listener.accept() {
+            // Never allow a new connection to hijack an active PipeWire client.
+            if self.client.is_some() {
+                warn!("rejecting extra audio IPC connection while an active client is connected");
+                drop(stream);
+                continue;
+            }
+            if !peer_is_authorized(&stream) {
+                warn!("rejecting unauthorized audio IPC peer");
+                drop(stream);
+                continue;
+            }
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(10)));
             if let Err(e) = stream.write_all(&self.hello.to_bytes()) {
@@ -357,6 +368,39 @@ impl AudioInputSource for UnixAudioServer {
 
         Ok(true)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn peer_is_authorized(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if ret != 0 {
+        return false;
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    if cred.uid == 0 || cred.uid == my_uid {
+        return true;
+    }
+    // Allow graphical session users with a live PipeWire socket (desktop or greeter).
+    Path::new(&format!("/run/user/{}/pipewire-0", cred.uid)).exists()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_is_authorized(_stream: &UnixStream) -> bool {
+    true
 }
 
 /// User-session PipeWire sink client connected to `/run/beatdropd/audio.sock`.
