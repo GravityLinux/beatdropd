@@ -1034,12 +1034,39 @@ impl DriverSafetySpec {
         check_pos("mechanical.kms_n_per_m", self.mechanical.kms_n_per_m)?;
         check_pos("mechanical.x_max_m", self.mechanical.x_max_m)?;
         check_pos("mechanical.amplitude_limit", self.mechanical.amplitude_limit)?;
+        if self.mechanical.amplitude_limit > 1.0 {
+            return Err(ConfigError::InvalidParam {
+                field: format!("{}.mechanical.amplitude_limit", self.name),
+                detail: format!("must be <= 1.0, got {}", self.mechanical.amplitude_limit),
+            });
+        }
+        if !self.mechanical.control_sample_peak {
+            return Err(ConfigError::InvalidParam {
+                field: format!("{}.mechanical.control_sample_peak", self.name),
+                detail: "sample peak protection must be enabled".to_string(),
+            });
+        }
+        if !self.mechanical.velocity_limit_m_s.is_finite()
+            || self.mechanical.velocity_limit_m_s < 0.0
+            || (self.mechanical.control_velocity && self.mechanical.velocity_limit_m_s <= 0.0)
+        {
+            return Err(ConfigError::InvalidParam {
+                field: format!("{}.mechanical.velocity_limit_m_s", self.name),
+                detail: format!(
+                    "must be finite >= 0 (and > 0 when control_velocity=true), got {}",
+                    self.mechanical.velocity_limit_m_s
+                ),
+            });
+        }
         check_pos("amp.volts_full_scale", self.amp.volts_full_scale)?;
         check_pos("amp.r_min_ohms", self.amp.r_min_ohms)?;
 
         if !self.thermal.ambient_c.is_finite()
             || !self.thermal.soft_limit_c.is_finite()
             || !self.thermal.hard_limit_c.is_finite()
+            || self.thermal.ambient_c < 0.0
+            || self.thermal.ambient_c > 85.0
+            || self.thermal.hard_limit_c > 180.0
             || self.thermal.soft_limit_c <= self.thermal.ambient_c
             || self.thermal.hard_limit_c <= self.thermal.soft_limit_c
         {
@@ -1155,6 +1182,15 @@ impl DeviceConfig {
                 detail: format!(
                     "input_channels must be > 0 and output_channels in 1..=32 (got {}/{})",
                     self.input_channels, self.output_channels
+                ),
+            });
+        }
+        if self.safety.lookahead_samples == 0 || self.safety.lookahead_samples > 1024 {
+            return Err(ConfigError::InvalidParam {
+                field: "safety.lookahead_samples".to_string(),
+                detail: format!(
+                    "must be in 1..=1024, got {}",
+                    self.safety.lookahead_samples
                 ),
             });
         }

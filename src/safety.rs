@@ -645,12 +645,15 @@ impl SafetyEngine {
                 let (post_ex_ratio, post_vel_ratio) =
                     ch.la_post_excursion.step_normalized_kinematics(preview as f32);
 
-                let g_ex_backup = if ch.control_displacement && post_ex_ratio > 0.98 {
+                // Always run broadband excursion and velocity backup guards even when the
+                // multiband displacement/velocity shelves are disabled (`control_displacement=false`).
+                // (`post_vel_ratio` is 0.0 when `velocity_limit_m_s == 0.0`.)
+                let g_ex_backup = if post_ex_ratio > 0.98 {
                     (0.95 / post_ex_ratio).min(1.0)
                 } else {
                     1.0
                 };
-                let g_vel_backup = if ch.control_velocity && post_vel_ratio > 0.98 {
+                let g_vel_backup = if post_vel_ratio > 0.98 {
                     (0.95 / post_vel_ratio).min(1.0)
                 } else {
                     1.0
@@ -757,14 +760,14 @@ impl SafetyEngine {
 
                 let mut y_f64 = sig * g_bb;
                 // H9 fix: real-time post-filter audio-path kinematics guard catches any
-                // shelf-shoulder release mismatch between lookahead preview and audio path.
-                if ch.control_displacement || ch.control_velocity {
+                // shelf-shoulder release mismatch or excursions when multiband shelf is off.
+                {
                     let (ax, av) = ch.audio_post_excursion.peek_normalized_kinematics(y_f64 as f32);
                     let mut g_fb = 1.0_f64;
-                    if ch.control_displacement && ax > 0.98 {
+                    if ax > 0.98 {
                         g_fb = g_fb.min(0.95 / ax);
                     }
-                    if ch.control_velocity && av > 0.98 {
+                    if av > 0.98 {
                         g_fb = g_fb.min(0.95 / av);
                     }
                     if g_fb < 1.0 {
@@ -783,9 +786,7 @@ impl SafetyEngine {
                 } else {
                     0.0
                 };
-                if ch.control_displacement || ch.control_velocity {
-                    let _ = ch.audio_post_excursion.step_normalized_kinematics(y_safe);
-                }
+                let _ = ch.audio_post_excursion.step_normalized_kinematics(y_safe);
                 audio[c][offset + i] = y_safe;
                 ch.out_scratch.push(y_safe);
             }

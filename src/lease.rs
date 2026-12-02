@@ -25,6 +25,45 @@ pub const DEFAULT_CONTROL_DEVICE: &str = "/dev/snd/controlC0";
 pub const SPEAKER_UNLOCK_KCTL: &str = "Speaker Volume Unlock";
 /// Existing read-only ALSA mixer kcontrol reporting kernel speaker protection fault flags.
 pub const SPEAKER_FAULT_KCTL: &str = "Speaker Protection Fault";
+/// Read-only ALSA mixer kcontrol reporting TDM-slot-ordered speaker driver labels.
+pub const SPEAKER_CHMAP_KCTL: &str = "Speaker Channel Map";
+
+/// Classify an ALSA mixer control name into `(is_speaker_volume, is_speaker_switch, is_vi_sense)`.
+/// Explicitly excludes headphone/headset/jack controls (e.g. `cs42l84` `"Jack DAC Playback Volume"`).
+pub(crate) fn classify_speaker_mixer_control(name: &str) -> (bool, bool, bool) {
+    if name == SPEAKER_UNLOCK_KCTL
+        || name == SPEAKER_FAULT_KCTL
+        || name == SPEAKER_CHMAP_KCTL
+        || name.starts_with("Jack ")
+        || name.contains("Headphone")
+        || name.contains("Headset")
+    {
+        return (false, false, false);
+    }
+
+    let has_speaker_prefix = name.starts_with("Left ")
+        || name.starts_with("Right ")
+        || name.starts_with("Front ")
+        || name.starts_with("Rear ")
+        || name.starts_with("Tweeter ")
+        || name.starts_with("Woofer ")
+        || name.starts_with("Speaker ");
+
+    let is_vol = name.ends_with("Speaker Volume")
+        || name.ends_with("Speaker Playback Volume")
+        || name.ends_with("Amp Gain Volume")
+        || (has_speaker_prefix && name.ends_with("DAC Playback Volume"));
+    let is_sw = name == "Speaker Switch"
+        || name.ends_with(" Speaker Switch")
+        || name == "Speaker Playback Switch"
+        || name.ends_with(" Speaker Playback Switch");
+    let is_sense = name == "ISENSE Switch"
+        || name.ends_with(" ISENSE Switch")
+        || name == "VSENSE Switch"
+        || name.ends_with(" VSENSE Switch");
+
+    (is_vol, is_sw, is_sense)
+}
 /// Strict 50 ms hard-IRQ watchdog magic value (signed 32-bit integer in `[INT_MIN, INT_MAX]`).
 pub const SPEAKER_MAGIC_STRICT: i32 = 0xdec1_be16_u32 as i32;
 /// Default kernel watchdog timeout (ms): fast enough to protect tweeters on userspace hang.
@@ -402,23 +441,7 @@ pub mod linux {
                 }
                 let len = id.name.iter().position(|&b| b == 0).unwrap_or(id.name.len());
                 let name = std::str::from_utf8(&id.name[..len]).unwrap_or("");
-                if name == SPEAKER_UNLOCK_KCTL || name == SPEAKER_FAULT_KCTL {
-                    continue;
-                }
-
-                let is_vol = name.ends_with("Speaker Volume")
-                    || name.ends_with("Speaker Playback Volume")
-                    || name.ends_with("DAC Playback Volume")
-                    || name.ends_with("Amp Gain Volume");
-                let is_sw = name == "Speaker Switch"
-                    || name.ends_with(" Speaker Switch")
-                    || name == "Speaker Playback Switch"
-                    || name.ends_with(" Speaker Playback Switch");
-                let is_sense = name == "ISENSE Switch"
-                    || name.ends_with(" ISENSE Switch")
-                    || name == "VSENSE Switch"
-                    || name.ends_with(" VSENSE Switch");
-
+                let (is_vol, is_sw, is_sense) = super::classify_speaker_mixer_control(name);
                 if !is_vol && !is_sw && !is_sense {
                     continue;
                 }

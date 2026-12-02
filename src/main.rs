@@ -947,6 +947,8 @@ mod tests {
         d0.link_group = None;
         d0.amp.volts_full_scale = 7.3;
         d0.mechanical.rdc_ohms = 4.2;
+        d0.mechanical.x_max_m = 0.01;
+        d0.mechanical.velocity_limit_m_s = 0.0;
         d0.mechanical.control_displacement = false;
         d0.mechanical.control_velocity = false;
         let mut d1 = d0.clone();
@@ -1243,10 +1245,14 @@ mod tests {
         d0.amp.volts_full_scale = 7.3;
         d0.amp.r_min_ohms = 4.2;
         d0.mechanical.rdc_ohms = 4.2;
+        d0.mechanical.x_max_m = 0.05;
+        d0.mechanical.velocity_limit_m_s = 0.0;
         d0.mechanical.control_displacement = false;
         d0.mechanical.control_velocity = false;
-        d0.thermal.soft_limit_c = 250.0;
-        d0.thermal.hard_limit_c = 300.0;
+        d0.thermal.r_coil_k_per_w = 1.0;
+        d0.thermal.r_magnet_k_per_w = 1.0;
+        d0.thermal.soft_limit_c = 160.0;
+        d0.thermal.hard_limit_c = 175.0;
         let mut d1 = d0.clone();
         d1.name = "r".to_string();
         rcfg.safety.drivers = vec![d0, d1];
