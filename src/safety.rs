@@ -798,10 +798,21 @@ impl SafetyEngine {
                 .excursion
                 .consume_post_block_power_w(&ch.out_scratch, ch.thermal.use_back_emf_power());
             actual_total_w += p_post;
+            let mut sum_sq = 0.0_f64;
+            for &s in &ch.out_scratch {
+                let x = if s.is_finite() { s as f64 } else { 0.0 };
+                sum_sq += x * x;
+            }
+            let cmd_v_rms = if ch.out_scratch.is_empty() {
+                0.0
+            } else {
+                (sum_sq / (ch.out_scratch.len() as f64)).sqrt() * ch.thermal.volts_full_scale()
+            };
             let vi = vi_sense
                 .and_then(|slice| slice.get(c).copied().flatten())
                 .map(|(v, i)| (&v[offset..offset + n_frames], &i[offset..offset + n_frames]));
-            ch.thermal.update_block_with_power(dt_s, p_post, vi);
+            ch.thermal
+                .update_block_with_power_and_vcmd(dt_s, p_post, Some(cmd_v_rms), vi);
             // Exp A1 + C7 fix: closed-loop SysID updates live R_dc(T) into TS biquads;
             // on V/I dropout or open-loop fallback, immediately reset back to conservative cold R_dc.
             let telem = ch.thermal.telemetry();

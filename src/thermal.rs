@@ -14,6 +14,9 @@ const MIN_IMPEDANCE_I_RMS_A: f64 = 0.025;
 const MIN_VI_COHERENCE_SQ: f64 = 0.96;
 /// Closed-loop V/I low-pass cutoff (Hz) — stays well below driver f0 to avoid back-EMF bias.
 const VI_LPF_CUTOFF_HZ: f64 = 100.0;
+/// Worst-case internal enclosure ambient temperature floor (°C) when no live SMC
+/// enclosure temperature sensor is available (99th-percentile hot-chassis bound).
+const MIN_WORST_CASE_AMBIENT_C: f64 = 65.0;
 
 #[derive(Debug, Clone, Copy)]
 struct LpBiquad {
@@ -127,6 +130,8 @@ pub struct ThermalModel {
     state: DriverThermalState,
     /// Pure open-loop coil rise floor (C7 fix: prevents drifted V/I from erasing real heating).
     dt_coil_open_c: f64,
+    /// Pure open-loop magnet rise floor (prevents scaled/drifted V/I from undercounting magnet heat).
+    dt_magnet_open_c: f64,
     last_power_w: f64,
     last_measured_r: Option<f64>,
     last_measured_temp: Option<f64>,
@@ -137,6 +142,11 @@ impl ThermalModel {
     pub fn new(spec: &DriverSafetySpec, sample_rate_hz: u32) -> Self {
         let (r_ref_ohms, t_ref_c, calibrated) = spec.effective_calibration();
         let (soft_limit_c, hard_limit_c) = spec.effective_limits_c();
+        let ambient_c = spec
+            .thermal
+            .ambient_c
+            .max(MIN_WORST_CASE_AMBIENT_C)
+            .min((soft_limit_c - 10.0).max(spec.thermal.ambient_c));
         let alpha_at_tref =
             spec.thermal.alpha_20c / (1.0 + spec.thermal.alpha_20c * (t_ref_c - 20.0));
         let sr = sample_rate_hz.max(8000) as f64;
@@ -146,7 +156,7 @@ impl ThermalModel {
             tau_coil: spec.thermal.tau_coil_s,
             r_magnet: spec.thermal.r_magnet_k_per_w,
             tau_magnet: spec.thermal.tau_magnet_s,
-            ambient_c: spec.thermal.ambient_c,
+            ambient_c,
             soft_limit_c,
             hard_limit_c,
             headroom_c: spec.thermal.headroom_c.clamp(0.0, 20.0),
@@ -165,6 +175,7 @@ impl ThermalModel {
             vi_dropout_s: 0.0,
             state: DriverThermalState::default(),
             dt_coil_open_c: 0.0,
+            dt_magnet_open_c: 0.0,
             last_power_w: 0.0,
             last_measured_r: None,
             last_measured_temp: None,
@@ -178,6 +189,10 @@ impl ThermalModel {
 
     pub fn slow_release_s(&self) -> f64 {
         self.slow_release_s
+    }
+
+    pub fn volts_full_scale(&self) -> f64 {
+        self.volts_full_scale
     }
 
     /// Restore persisted state, decaying temperatures analytically by elapsed time.
@@ -194,6 +209,7 @@ impl ThermalModel {
         self.state.dt_coil_c = saved.dt_coil_c.clamp(0.0, 200.0) * decay_coil;
         self.dt_coil_open_c = self.state.dt_coil_c;
         self.state.dt_magnet_c = saved.dt_magnet_c.clamp(0.0, 200.0) * decay_mag;
+        self.dt_magnet_open_c = self.state.dt_magnet_c;
         self.state.closed_loop_bias_c = saved.closed_loop_bias_c.clamp(-5.0, 80.0) * decay_mag;
     }
 
@@ -205,6 +221,7 @@ impl ThermalModel {
         self.state.dt_coil_c = warm_coil;
         self.dt_coil_open_c = warm_coil;
         self.state.dt_magnet_c = warm_mag;
+        self.dt_magnet_open_c = warm_mag;
         self.state.closed_loop_bias_c = 0.0;
     }
 
@@ -214,6 +231,7 @@ impl ThermalModel {
         self.state.dt_coil_c = self.state.dt_coil_c.max(warm_coil);
         self.dt_coil_open_c = self.dt_coil_open_c.max(warm_coil);
         self.state.dt_magnet_c = self.state.dt_magnet_c.max(warm_mag);
+        self.dt_magnet_open_c = self.dt_magnet_open_c.max(warm_mag);
         if self.state.closed_loop_bias_c < 0.0 {
             self.state.closed_loop_bias_c = 0.0;
         }
@@ -221,7 +239,12 @@ impl ThermalModel {
 
     fn warm_start_rises(&self) -> (f64, f64) {
         let headroom = (self.soft_limit_c - self.ambient_c).max(10.0);
-        (0.55 * headroom, 0.35 * headroom)
+        // Use the steady-state thermal resistance split so the slow magnet node is not
+        // underestimated after a quick reboot following sustained playback.
+        let r_sum = (self.r_coil + self.r_magnet).max(1e-6);
+        let mag_frac = (self.r_magnet / r_sum).clamp(0.35, 0.85);
+        let coil_frac = (1.0 - mag_frac).max(0.15);
+        (0.90 * coil_frac * headroom, 0.90 * mag_frac * headroom)
     }
 
     pub fn state(&self) -> DriverThermalState {
@@ -268,11 +291,22 @@ impl ThermalModel {
     }
 
     /// Advance the 2-node thermal model over a block of duration `dt_s` given
-    /// modeled open-loop electrical power `p_open_w` and optional closed-loop V/I capture.
+    /// modeled open-loop electrical power `p_open_w`, optional commanded RMS voltage
+    /// `cmd_v_rms_v`, and optional closed-loop V/I capture.
     pub fn update_block_with_power(
         &mut self,
         dt_s: f64,
         p_open_w: f64,
+        vi_sense: Option<(&[f32], &[f32])>,
+    ) {
+        self.update_block_with_power_and_vcmd(dt_s, p_open_w, None, vi_sense);
+    }
+
+    pub fn update_block_with_power_and_vcmd(
+        &mut self,
+        dt_s: f64,
+        p_open_w: f64,
+        cmd_v_rms_v: Option<f64>,
         vi_sense: Option<(&[f32], &[f32])>,
     ) {
         if !dt_s.is_finite() || dt_s <= 0.0 {
@@ -336,7 +370,18 @@ impl ThermalModel {
                             0.0
                         };
 
-                        let lf_valid = i_lp_rms >= MIN_IMPEDANCE_I_RMS_A
+                        let v_rms = (sum_vv / n).sqrt();
+                        // Sanity-check sensed voltage against commanded PCM voltage so a scaled
+                        // or mismatched V-sense channel can never undercount real heating.
+                        let v_scale_plausible = match cmd_v_rms_v {
+                            Some(v_cmd) if v_cmd.is_finite() && v_cmd > 0.25 => {
+                                v_rms >= 0.85 * v_cmd && v_rms <= 1.25 * v_cmd
+                            }
+                            _ => true,
+                        };
+
+                        let lf_valid = v_scale_plausible
+                            && i_lp_rms >= MIN_IMPEDANCE_I_RMS_A
                             && sum_vi_lp > 0.0
                             && coh_sq_lp >= MIN_VI_COHERENCE_SQ;
 
@@ -396,6 +441,9 @@ impl ThermalModel {
                             if self.state.dt_coil_c < self.dt_coil_open_c {
                                 self.state.dt_coil_c = self.dt_coil_open_c;
                             }
+                            if self.state.dt_magnet_c < self.dt_magnet_open_c {
+                                self.state.dt_magnet_c = self.dt_magnet_open_c;
+                            }
                             p_eff = p_open.max(p_meas);
                         }
                     } else {
@@ -409,6 +457,9 @@ impl ThermalModel {
                         if self.state.dt_coil_c < self.dt_coil_open_c {
                             self.state.dt_coil_c = self.dt_coil_open_c;
                         }
+                        if self.state.dt_magnet_c < self.dt_magnet_open_c {
+                            self.state.dt_magnet_c = self.dt_magnet_open_c;
+                        }
                         p_eff = p_open;
                     }
                 }
@@ -421,6 +472,9 @@ impl ThermalModel {
                     if self.state.dt_coil_c < self.dt_coil_open_c {
                         self.state.dt_coil_c = self.dt_coil_open_c;
                     }
+                    if self.state.dt_magnet_c < self.dt_magnet_open_c {
+                        self.state.dt_magnet_c = self.dt_magnet_open_c;
+                    }
                     p_eff = p_open;
                 }
             }
@@ -430,9 +484,14 @@ impl ThermalModel {
         let a_mag = (-dt_s / self.tau_magnet).exp();
         self.dt_coil_open_c =
             a_coil * self.dt_coil_open_c + (1.0 - a_coil) * self.r_coil * p_open;
-        self.state.dt_coil_c = a_coil * self.state.dt_coil_c + (1.0 - a_coil) * self.r_coil * p_eff;
+        self.dt_magnet_open_c =
+            a_mag * self.dt_magnet_open_c + (1.0 - a_mag) * self.r_magnet * p_open;
+        let coil_floor = (self.dt_coil_open_c - 5.0).max(0.0);
+        let mag_floor = (self.dt_magnet_open_c - 5.0).max(0.0);
+        self.state.dt_coil_c =
+            (a_coil * self.state.dt_coil_c + (1.0 - a_coil) * self.r_coil * p_eff).max(coil_floor);
         self.state.dt_magnet_c =
-            a_mag * self.state.dt_magnet_c + (1.0 - a_mag) * self.r_magnet * p_eff;
+            (a_mag * self.state.dt_magnet_c + (1.0 - a_mag) * self.r_magnet * p_eff).max(mag_floor);
         self.last_power_w = p_eff;
     }
 
