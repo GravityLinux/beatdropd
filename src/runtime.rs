@@ -376,6 +376,14 @@ where
                     break;
                 }
                 armed = true;
+                // Immediately mark persisted thermal state dirty (clean_shutdown=false) so an
+                // early crash after restart can never reuse a prior clean-shutdown snapshot.
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = snap_tx.try_send(pipeline.safety().snapshot_with_clean(now_s, false));
+                last_persist = Instant::now();
                 info!("audio active; armed 50 ms hard-IRQ watchdog and unmuted speakers");
             }
 
@@ -436,13 +444,13 @@ where
             }
         }
 
-        if last_persist.elapsed() >= Duration::from_secs(5) {
+        if last_persist.elapsed() >= Duration::from_millis(500) {
             last_persist = Instant::now();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let _ = snap_tx.try_send(pipeline.safety().snapshot(now));
+            let _ = snap_tx.try_send(pipeline.safety().snapshot_with_clean(now, false));
         }
     }
 

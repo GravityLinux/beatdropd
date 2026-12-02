@@ -855,12 +855,17 @@ impl SafetyEngine {
     }
 
     pub fn snapshot(&self, now_unix_s: u64) -> ThermalSnapshot {
+        self.snapshot_with_clean(now_unix_s, false)
+    }
+
+    pub fn snapshot_with_clean(&self, now_unix_s: u64, clean_shutdown: bool) -> ThermalSnapshot {
         let (boot_id, saved_boottime_s) = current_boot_id_and_boottime();
         ThermalSnapshot {
             version: 2,
             saved_unix_s: now_unix_s,
             boot_id,
             saved_boottime_s,
+            clean_shutdown,
             drivers: self
                 .channels
                 .iter()
@@ -918,6 +923,9 @@ impl SafetyEngine {
         for ch in &mut self.channels {
             if let Some(&saved) = map.get(ch.name.as_str()) {
                 ch.thermal.restore_state(saved, elapsed_s);
+                if !snapshot.clean_shutdown {
+                    ch.thermal.floor_at_warm_start();
+                }
             } else {
                 ch.thermal.assume_warm_start();
             }
@@ -931,7 +939,7 @@ impl SafetyEngine {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let snap = self.snapshot(now);
+        let snap = self.snapshot_with_clean(now, true);
         let json = serde_json::to_vec_pretty(&snap)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let tmp = path.with_extension("json.tmp");

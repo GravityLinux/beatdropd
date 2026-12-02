@@ -79,6 +79,10 @@ pub struct ThermalSnapshot {
     /// Monotonic `CLOCK_BOOTTIME` seconds at save time (immune to NTP wall-clock jumps).
     #[serde(default)]
     pub saved_boottime_s: Option<u64>,
+    /// True only when written during a graceful muted teardown; crash/periodic snapshots
+    /// leave this false so restarts never decay below conservative warm-start temperatures.
+    #[serde(default)]
+    pub clean_shutdown: bool,
     pub drivers: Vec<(String, DriverThermalState)>,
 }
 
@@ -197,11 +201,27 @@ impl ThermalModel {
     /// state file, or untrusted wall-clock jump (C12).
     #[allow(dead_code)]
     pub fn assume_warm_start(&mut self) {
-        let headroom = (self.soft_limit_c - self.ambient_c).max(10.0);
-        self.state.dt_coil_c = 0.55 * headroom;
-        self.dt_coil_open_c = self.state.dt_coil_c;
-        self.state.dt_magnet_c = 0.35 * headroom;
+        let (warm_coil, warm_mag) = self.warm_start_rises();
+        self.state.dt_coil_c = warm_coil;
+        self.dt_coil_open_c = warm_coil;
+        self.state.dt_magnet_c = warm_mag;
         self.state.closed_loop_bias_c = 0.0;
+    }
+
+    /// Floor restored state at warm-start values when recovering from an unclean/crash snapshot.
+    pub fn floor_at_warm_start(&mut self) {
+        let (warm_coil, warm_mag) = self.warm_start_rises();
+        self.state.dt_coil_c = self.state.dt_coil_c.max(warm_coil);
+        self.dt_coil_open_c = self.dt_coil_open_c.max(warm_coil);
+        self.state.dt_magnet_c = self.state.dt_magnet_c.max(warm_mag);
+        if self.state.closed_loop_bias_c < 0.0 {
+            self.state.closed_loop_bias_c = 0.0;
+        }
+    }
+
+    fn warm_start_rises(&self) -> (f64, f64) {
+        let headroom = (self.soft_limit_c - self.ambient_c).max(10.0);
+        (0.55 * headroom, 0.35 * headroom)
     }
 
     pub fn state(&self) -> DriverThermalState {

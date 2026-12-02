@@ -3,6 +3,8 @@ Description=Gravity Speaker Protection and Acoustic DSP Daemon
 Documentation=https://github.com/GravityLinux
 After=local-fs.target sound.target
 ConditionPathExists=/proc/device-tree/chosen/apple,acoustic-id
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -15,7 +17,7 @@ StateDirectory=beatdropd
 StateDirectoryMode=0750
 ExecStart=/usr/bin/beatdropd --config-dir /var/lib/beatdropd --state-file /var/lib/beatdropd/thermal_state.json --audio-socket /run/beatdropd/audio.sock --control-socket /run/beatdropd/control.sock
 Restart=on-failure
-RestartSec=2
+RestartSec=5
 TimeoutStopSec=5
 
 # Real-time audio & memory locking

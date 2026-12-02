@@ -1065,9 +1065,9 @@ mod tests {
         assert!(count > 100);
         assert!((ratio_sum / count as f64 - 0.1).abs() < 1e-4);
 
-        // Save snapshot and verify exponential cooldown on restart
+        // Save clean-shutdown snapshot and verify exponential cooldown on restart
         let hot_t = engine.telemetry()[0].thermal.temp_coil_c;
-        let mut snap = engine.snapshot(1_000_000);
+        let mut snap = engine.snapshot_with_clean(1_000_000, true);
         if let Some(bt) = snap.saved_boottime_s {
             // On Linux, CLOCK_BOOTTIME governs cooldown (NTP wall-clock jumps are ignored).
             let mut ntp_jump = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
@@ -1082,6 +1082,20 @@ mod tests {
         later.restore_snapshot(&snap, 1_000_005);
         let later_t = later.telemetry()[0].thermal.temp_coil_c;
         assert!(later_t < hot_t && later_t > 50.0);
+
+        // Unclean/crash snapshot must NEVER restore colder than conservative warm-start.
+        let mut crash_snap = engine.snapshot_with_clean(1_000_000, false);
+        crash_snap.drivers[0].1.dt_coil_c = 0.0;
+        crash_snap.drivers[0].1.dt_magnet_c = 0.0;
+        let mut warm_ref = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+        warm_ref.assume_warm_start();
+        let mut crash_restored = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+        crash_restored.restore_snapshot(&crash_snap, 1_000_002);
+        assert!(
+            crash_restored.telemetry()[0].thermal.temp_coil_c
+                >= warm_ref.telemetry()[0].thermal.temp_coil_c - 1e-6,
+            "crash restore must floor at warm-start temperature"
+        );
     }
 
     #[test]
@@ -1408,7 +1422,7 @@ mod tests {
         tw.calibration_bounds.uncalibrated_margin_c = 0.0;
         cfg.safety.drivers = vec![tw];
         let mut eng = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
-        let mut snap = eng.snapshot(1000);
+        let mut snap = eng.snapshot_with_clean(1000, true);
         snap.drivers[0].1.dt_coil_c = 67.5; // 50 + 67.5 = 117.5 C (< soft_limit 120 - 2 = 118)
         eng.restore_snapshot(&snap, 1000);
         let mut sq = vec![0.98_f32; 256];
