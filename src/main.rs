@@ -2295,4 +2295,43 @@ mod tests {
             "VelocityIgnoreLowBand=true must exempt 150 Hz bass, got {bass_cut_db:.2} dB"
         );
     }
+
+    #[test]
+    fn refuses_missing_speaker_id_on_distinct_multivendor_boards() {
+        let dir = std::env::temp_dir().join("beatdropd_test_missing_spkid");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dummy = dir.join("AID35.json");
+        std::fs::write(&dummy, b"{}").unwrap();
+
+        // AID35 (M4 Pro/Max 16") has distinct vendor strips (spk0 != spk3), so missing
+        // apple,speaker-id must fail closed with MissingSpeakerId rather than falling back.
+        let hw_aid35_none = HardwareIdentity {
+            acoustic_id: 35,
+            speaker_id: None,
+            spts: vec![],
+        };
+        let err = load_and_verify_config(&dummy, &hw_aid35_none, EXPECTED_CONFIG_HASHES)
+            .expect_err("multi-vendor AID35 without speaker_id must fail closed");
+        assert!(
+            matches!(err, ConfigError::MissingSpeakerId { acoustic_id: 35 }),
+            "expected MissingSpeakerId for AID35, got {err:?}"
+        );
+
+        // AID36 (Mac mini M4) has identical generic/vendor strips and no speaker-id GPIO,
+        // so missing speaker_id is still allowed (fails on dummy JSON hash, not MissingSpeakerId).
+        let hw_aid36_none = HardwareIdentity {
+            acoustic_id: 36,
+            speaker_id: None,
+            spts: vec![],
+        };
+        let err36 = load_and_verify_config(&dummy, &hw_aid36_none, EXPECTED_CONFIG_HASHES)
+            .expect_err("dummy hash must fail");
+        assert!(
+            matches!(err36, ConfigError::HashMismatch { .. }),
+            "AID36 without speaker_id must reach HashMismatch, not MissingSpeakerId: {err36:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
