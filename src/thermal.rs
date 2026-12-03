@@ -14,9 +14,6 @@ const MIN_IMPEDANCE_I_RMS_A: f64 = 0.025;
 const MIN_VI_COHERENCE_SQ: f64 = 0.96;
 /// Closed-loop V/I low-pass cutoff (Hz) — stays well below driver f0 to avoid back-EMF bias.
 const VI_LPF_CUTOFF_HZ: f64 = 100.0;
-/// Worst-case internal enclosure ambient temperature floor (°C) when no live SMC
-/// enclosure temperature sensor is available (99th-percentile hot-chassis bound).
-const MIN_WORST_CASE_AMBIENT_C: f64 = 65.0;
 
 #[derive(Debug, Clone, Copy)]
 struct LpBiquad {
@@ -142,11 +139,7 @@ impl ThermalModel {
     pub fn new(spec: &DriverSafetySpec, sample_rate_hz: u32) -> Self {
         let (r_ref_ohms, t_ref_c, calibrated) = spec.effective_calibration();
         let (soft_limit_c, hard_limit_c) = spec.effective_limits_c();
-        let ambient_c = spec
-            .thermal
-            .ambient_c
-            .max(MIN_WORST_CASE_AMBIENT_C)
-            .min((soft_limit_c - 10.0).max(spec.thermal.ambient_c));
+        let ambient_c = spec.thermal.ambient_c;
         let alpha_at_tref =
             spec.thermal.alpha_20c / (1.0 + spec.thermal.alpha_20c * (t_ref_c - 20.0));
         let sr = sample_rate_hz.max(8000) as f64;

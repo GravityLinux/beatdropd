@@ -37,99 +37,99 @@ pub struct ExpectedHashEntry {
 /// Populated as each board's deterministic JSON tuning compiler output is qualified.
 /// Contains zero Apple tuning data — only 32-byte SHA-256 integrity digests.
 pub const EXPECTED_CONFIG_HASHES: &[ExpectedHashEntry] = &[
-    ExpectedHashEntry { acoustic_id: 3, speaker_id: None, sha256_allowlist: &["6693c35ed9554abcc3100ebf1723667588513fae07037df56b41a9b438af7264"] },
-    ExpectedHashEntry { acoustic_id: 4, speaker_id: None, sha256_allowlist: &["368f1d922a7d45c85154f91ef7825351ebea03ff9cdcf17375f0f0a4f037efa8"] },
-    ExpectedHashEntry { acoustic_id: 5, speaker_id: None, sha256_allowlist: &["8cc4d05862a8686e324e854a959c8cb3a52f22f4d168e7da74aa93d50268c33a"] },
-    ExpectedHashEntry { acoustic_id: 6, speaker_id: None, sha256_allowlist: &["7f7bde17c1ab576798a8e6311af26820d80795a45e7ce11a5f4f6098994b7f83"] },
-    ExpectedHashEntry { acoustic_id: 7, speaker_id: None, sha256_allowlist: &["e1ae91beb683c4b4cdf6b318a9edb341c96621c205d305c7316696af32594e54"] },
-    ExpectedHashEntry { acoustic_id: 8, speaker_id: None, sha256_allowlist: &["412a76d781268b4696558042bd76bb0d2252c5073a15e2cfe0a7f9fcce1b82b3"] },
-    ExpectedHashEntry { acoustic_id: 8, speaker_id: Some(0), sha256_allowlist: &["f73f92104523661e75d83e9917243eda1ee628019e7556806a37355a3561ff0c"] },
-    ExpectedHashEntry { acoustic_id: 8, speaker_id: Some(3), sha256_allowlist: &["3bcab616880086c9ae9c84d7cc8b99650b83858e8f88336e820c763542885216"] },
-    ExpectedHashEntry { acoustic_id: 9, speaker_id: None, sha256_allowlist: &["11bb71b71148d200806ef68171fe72d4088a1ea449fa24dd1ee73a5dfcf044dc"] },
-    ExpectedHashEntry { acoustic_id: 9, speaker_id: Some(0), sha256_allowlist: &["b9ea204503630bbb95c47f7b20f48a6ef7b4115d4e5f11343e190fd69dd9b608"] },
-    ExpectedHashEntry { acoustic_id: 9, speaker_id: Some(3), sha256_allowlist: &["5d9ffb25deb0f60c83c70782e6f79cd10e70790bb1179845d28f0628b071907d"] },
-    ExpectedHashEntry { acoustic_id: 10, speaker_id: None, sha256_allowlist: &["0cd21c5ae8ea8d54f5cfe66f2a14ee3285250a933de1e25f38fc3f8a70917570"] },
-    ExpectedHashEntry { acoustic_id: 12, speaker_id: None, sha256_allowlist: &["b8b057da7521791f37b545c344e36b8d86b4a1ac71e4b1d6d950a3c617d89681"] },
-    ExpectedHashEntry { acoustic_id: 13, speaker_id: None, sha256_allowlist: &["563a32d07721f27e5f6fa973e039b2126187a99bd8e3796fd697403d4574657d"] },
-    ExpectedHashEntry { acoustic_id: 14, speaker_id: None, sha256_allowlist: &["e0eb6ef6ac5a223257999737e045051b69a8296a83eefcb12c3c7adc4fa3f8a7"] },
-    ExpectedHashEntry { acoustic_id: 14, speaker_id: Some(0), sha256_allowlist: &["78ac5f3894c1b8bd6c96376b6f2e45428c49a084b66b3b6b048a039a4cb21a74"] },
-    ExpectedHashEntry { acoustic_id: 14, speaker_id: Some(3), sha256_allowlist: &["62f9097ee1cf4b026791c7ce810de45ddcfa16b4ca6917c908dfe79adf3e10f1"] },
-    ExpectedHashEntry { acoustic_id: 15, speaker_id: None, sha256_allowlist: &["e6277a7299c38b3f34dbecb1852cada636eff72a526af0db973fbac185c7b9df"] },
-    ExpectedHashEntry { acoustic_id: 15, speaker_id: Some(0), sha256_allowlist: &["2a6ed1f7625225f7864d3b09a1cabf0997398586f44f2a7e5eadf283f4646e74"] },
-    ExpectedHashEntry { acoustic_id: 15, speaker_id: Some(3), sha256_allowlist: &["8f9c148d1d79655bc1c27c67a3c14be4fc155901adfbcc8f3e62390bbd270a31"] },
-    ExpectedHashEntry { acoustic_id: 18, speaker_id: None, sha256_allowlist: &["ccaa6091549fe968975bcd69af85b6616fbe43bab0fce51b690615fedbac5ed2"] },
-    ExpectedHashEntry { acoustic_id: 19, speaker_id: None, sha256_allowlist: &["6458934fd72f7ed7abd7571f38536d285b81e428b3898b23a8214bce1ed78d8c"] },
-    ExpectedHashEntry { acoustic_id: 19, speaker_id: Some(0), sha256_allowlist: &["84302aa2428f538a5d4942119032548f93f76ddc13241ae0ec4e36b9cf012602"] },
-    ExpectedHashEntry { acoustic_id: 19, speaker_id: Some(3), sha256_allowlist: &["1d18cfa82093de70470354ebb7ea0d9f42447598baebf2312271ea264840d525"] },
-    ExpectedHashEntry { acoustic_id: 20, speaker_id: None, sha256_allowlist: &["26df21a8f1aa599aa2acc9b462a280037981e9b8625749b378ded9a4a362825b"] },
-    ExpectedHashEntry { acoustic_id: 21, speaker_id: None, sha256_allowlist: &["c8972b7273ac3302da4cb40b47e598713da44dbd58d89cb2d0f865c77c748630"] },
-    ExpectedHashEntry { acoustic_id: 21, speaker_id: Some(0), sha256_allowlist: &["13c4d543ea3f126b4042040e69be73520bda64abc1148d01b6d7bb863e0160a9"] },
-    ExpectedHashEntry { acoustic_id: 21, speaker_id: Some(3), sha256_allowlist: &["94cba6478a351cc07facb2bd1bfe5695f28b02d4a6fc9e2940dddbd86ee4fbe3"] },
-    ExpectedHashEntry { acoustic_id: 22, speaker_id: None, sha256_allowlist: &["3214c2b5e2ab30914e47b505edd8d06e9915ea3b7169423b220801f18c61ebe7"] },
-    ExpectedHashEntry { acoustic_id: 22, speaker_id: Some(0), sha256_allowlist: &["74410e4917442866362f4c556a2e00b3fef3c154848e0e3d5181828be0e82711"] },
-    ExpectedHashEntry { acoustic_id: 22, speaker_id: Some(3), sha256_allowlist: &["e038acd5fb44ef76b025229073c5e1820d002d902b3a401755b6e106815ab5cc"] },
-    ExpectedHashEntry { acoustic_id: 23, speaker_id: None, sha256_allowlist: &["d5339ed7ea5f90be35098e6ae717a0e2ba0562657b19145d8b9a194121b8cc2f"] },
-    ExpectedHashEntry { acoustic_id: 23, speaker_id: Some(0), sha256_allowlist: &["90cb032de9c357923dd70c09b04dde6010b531b8e85e45c3b19e1b14dcc7e478"] },
-    ExpectedHashEntry { acoustic_id: 23, speaker_id: Some(3), sha256_allowlist: &["73921f2515142afd5f308e9780b10a37dbf5e50cc26566860cdd6cbd2a0f378f"] },
-    ExpectedHashEntry { acoustic_id: 24, speaker_id: None, sha256_allowlist: &["576aa736846a5717df41dfc68c9d4ef2084a01a951d2630a33d9944a4c316e1d"] },
-    ExpectedHashEntry { acoustic_id: 24, speaker_id: Some(0), sha256_allowlist: &["7eb209507fad3e2b7abf83acffdedfb5b71d542e187d1fab09f9d86aed960c51"] },
-    ExpectedHashEntry { acoustic_id: 24, speaker_id: Some(3), sha256_allowlist: &["d6498f83fe24b61094e308c4fa644922c923dc418c8a1cf45903a8f589589111"] },
-    ExpectedHashEntry { acoustic_id: 25, speaker_id: None, sha256_allowlist: &["00b30505ff9632d3222c6536d8365d72532f5a2017b19be3cfb20d1ddc91005d"] },
-    ExpectedHashEntry { acoustic_id: 25, speaker_id: Some(0), sha256_allowlist: &["bbbf8b4a24d1fe51ecbc7b1b0f0c950b128ce55e9f359b0c348928f8ed7407c4"] },
-    ExpectedHashEntry { acoustic_id: 25, speaker_id: Some(3), sha256_allowlist: &["d5e6a246ae411def13c91dd9c3b4cabde6d4159733b86e664f1af0ea694fc81d"] },
-    ExpectedHashEntry { acoustic_id: 26, speaker_id: None, sha256_allowlist: &["9eca5ffb7c6793c7de3ef905e3fb478b6fa467b20c7bcaefd703163d7c114ba3"] },
-    ExpectedHashEntry { acoustic_id: 27, speaker_id: None, sha256_allowlist: &["186f1bc0a57f29a0aa98a5a7ae39936f6730294c1948eda5342b51dbd77c1a52"] },
-    ExpectedHashEntry { acoustic_id: 27, speaker_id: Some(0), sha256_allowlist: &["28fb2a576f01f3a668916ef1365ca75c1a2c0f56c87cefd04c65ce5d6091680d"] },
-    ExpectedHashEntry { acoustic_id: 27, speaker_id: Some(3), sha256_allowlist: &["90346c314787412ea59814aa98e94efe047a11b9aec93f3f1c424e7d0d2a91cb"] },
-    ExpectedHashEntry { acoustic_id: 28, speaker_id: None, sha256_allowlist: &["ad2f3a107e25bc003d98a34ac4f3e1aecf0e84bf92f9889ec87feb240def5160"] },
-    ExpectedHashEntry { acoustic_id: 28, speaker_id: Some(0), sha256_allowlist: &["227021a82ff75d15c0650fa7877439bab524d1f5db766889d61fb99c38c501d7"] },
-    ExpectedHashEntry { acoustic_id: 28, speaker_id: Some(3), sha256_allowlist: &["545d09724420c562c556266d6eb9b763aa83c4dc4005a6ae6f50c21cd5d7451e"] },
-    ExpectedHashEntry { acoustic_id: 29, speaker_id: None, sha256_allowlist: &["d9398d48d2dbab6a224555ad3630e5089bb3c0115255c7afa5359b51d4781e8d"] },
-    ExpectedHashEntry { acoustic_id: 29, speaker_id: Some(0), sha256_allowlist: &["6d58b8d4fd86c6c1935a9f48f436155a24123a4c9c6602f1d31e193aa710ce65"] },
-    ExpectedHashEntry { acoustic_id: 29, speaker_id: Some(3), sha256_allowlist: &["2e28837b709f9f0f06f7c2bd6bb71bfadbeee1d6411efdec3b95c079e776a26d"] },
-    ExpectedHashEntry { acoustic_id: 30, speaker_id: None, sha256_allowlist: &["380c391fd0cfeb24e2d6721aea939014ddb3ca75085e2fb101a8e62401c86c83"] },
-    ExpectedHashEntry { acoustic_id: 30, speaker_id: Some(0), sha256_allowlist: &["0520b1a09288cd592f9b0a17c969e0ea030eab2f48a617cb4604e4bf386e2f7f"] },
-    ExpectedHashEntry { acoustic_id: 30, speaker_id: Some(3), sha256_allowlist: &["ebf948d1032e499d384fe5617ea20c913008f985a92f659b2b9b47de6275c1aa"] },
-    ExpectedHashEntry { acoustic_id: 31, speaker_id: None, sha256_allowlist: &["9953e8cee44f4f2e38c75a35651dfd43a6b2fc0dc15d6f1e4ceb4dd43ae6ecc4"] },
-    ExpectedHashEntry { acoustic_id: 32, speaker_id: None, sha256_allowlist: &["561315602b4bf6ca8628f18a3f3bc3debaf3065fb567b4079693cbc51793b0dd"] },
-    ExpectedHashEntry { acoustic_id: 32, speaker_id: Some(0), sha256_allowlist: &["48341cb8d14ecabf726ba7ba70c812e04d19b7d1ff46cd026ea4b7687e4d2789"] },
-    ExpectedHashEntry { acoustic_id: 32, speaker_id: Some(3), sha256_allowlist: &["a64407c2f9f3e09e1f182a8f8d5a610794ca7770c983b1808529b175951fd100"] },
-    ExpectedHashEntry { acoustic_id: 33, speaker_id: None, sha256_allowlist: &["33659f09bbd33e0e89462c4dce78805c4c1a3c3a25885334660976bf4bca992e"] },
-    ExpectedHashEntry { acoustic_id: 33, speaker_id: Some(0), sha256_allowlist: &["f1ab8209174381c629292f53b613749ad27fc7eef378e12fa48b30f502200edc"] },
-    ExpectedHashEntry { acoustic_id: 33, speaker_id: Some(3), sha256_allowlist: &["49ee0a98b7ed4553a1c266048043de5737604d1dcd411bf1f49130d5b42de1e9"] },
-    ExpectedHashEntry { acoustic_id: 34, speaker_id: None, sha256_allowlist: &["90b5646f011e82e37d5770c4cd81982e7958c4f6aac760afd825fb265ecbe3f9"] },
-    ExpectedHashEntry { acoustic_id: 34, speaker_id: Some(0), sha256_allowlist: &["27fc307ba285e8c940a132c8ac787f3e5ffb6eefefae735f1aff744b1867e5df"] },
-    ExpectedHashEntry { acoustic_id: 34, speaker_id: Some(3), sha256_allowlist: &["02cfc32d3f7864c15ed9a47eedfa19a1a7429e2a39abe6129f87bf0a02fb4b8b"] },
-    ExpectedHashEntry { acoustic_id: 35, speaker_id: None, sha256_allowlist: &["8a060190df885ff663efafe557298bd4d6b12f92b5d9c9c821546d39f7f5ce2f"] },
-    ExpectedHashEntry { acoustic_id: 35, speaker_id: Some(0), sha256_allowlist: &["7b37b21bb9639ef261ff73796b5a02ed0a6ddfd6d1013bafbc28bc24322e1913"] },
-    ExpectedHashEntry { acoustic_id: 35, speaker_id: Some(3), sha256_allowlist: &["baea3ce2b44fbc3565a4b3be36caf3f0f7526f4fee74efa51547e97ed6b1b3d4"] },
-    ExpectedHashEntry { acoustic_id: 36, speaker_id: None, sha256_allowlist: &["794616fd3741bc5bad50bd6e37fc56bd0aa81b3b4fc0718ad50ea5a0d7f36e0f"] },
-    ExpectedHashEntry { acoustic_id: 36, speaker_id: Some(0), sha256_allowlist: &["fabc4c6634ca1552151227788a3a7286f602b17708c7a488e049bf1f684e2395"] },
-    ExpectedHashEntry { acoustic_id: 36, speaker_id: Some(3), sha256_allowlist: &["153fcd925ae8f6d66eb261bcfde4622fc44d40f79ec03e4e49d02ec52a1fee31"] },
-    ExpectedHashEntry { acoustic_id: 37, speaker_id: None, sha256_allowlist: &["7ca911a8e3fc6a18821a062989e60fc0a2d057d19ddc6c1cbecc68492c752959"] },
-    ExpectedHashEntry { acoustic_id: 38, speaker_id: None, sha256_allowlist: &["cc2b32cb3c3369ebf8453bc8da8d9a723ea405ae6fed02b89e5db96655e28954"] },
-    ExpectedHashEntry { acoustic_id: 38, speaker_id: Some(0), sha256_allowlist: &["e70f123b2118618bb318eb80ecfe9556fac60d9d55877742bbabad39545e9ce2"] },
-    ExpectedHashEntry { acoustic_id: 38, speaker_id: Some(3), sha256_allowlist: &["834771cc9b9fd1da9dfc40645360adaf1c6112f8602a9f2d71c95b6da20a7bed"] },
-    ExpectedHashEntry { acoustic_id: 39, speaker_id: None, sha256_allowlist: &["1588a73f0bc3021c15e0234fb7c086dd136db79e2172fd0b58c9670709cd6d0c"] },
-    ExpectedHashEntry { acoustic_id: 39, speaker_id: Some(0), sha256_allowlist: &["cd3339868d0cbd46e555618d4eb0cf797e8144c3388f6f3a7265c029162257c9"] },
-    ExpectedHashEntry { acoustic_id: 39, speaker_id: Some(3), sha256_allowlist: &["0266e9ab3a197332ab408886ca227281c08b5cb514e6bdf110524728e650069b"] },
-    ExpectedHashEntry { acoustic_id: 40, speaker_id: None, sha256_allowlist: &["f5ff31e68117c0ba9849906ddb9d7aca2926a0ceb49d3dd4593b592d48723924"] },
-    ExpectedHashEntry { acoustic_id: 40, speaker_id: Some(0), sha256_allowlist: &["ea642f74f23ca0c232ea7ff55002a4ed5424769b6f062a5df5e4fdc8d4346584"] },
-    ExpectedHashEntry { acoustic_id: 40, speaker_id: Some(3), sha256_allowlist: &["d755be242061316934abfb182994d300d4bd97fcc42b4cb0245fc5d6b5ae77af"] },
-    ExpectedHashEntry { acoustic_id: 41, speaker_id: None, sha256_allowlist: &["52ce378cfa44ebfba12faa059a39ac2ed1b865a3b8b5b63e77d9a9d9a7b3c5bf"] },
-    ExpectedHashEntry { acoustic_id: 41, speaker_id: Some(0), sha256_allowlist: &["11c76074d27630bef280b2dfa5d77c822c16c6faf93ffbb0804a97f910da3e9e"] },
-    ExpectedHashEntry { acoustic_id: 41, speaker_id: Some(3), sha256_allowlist: &["43cf45baee91d6a3437c25e166c95adbcaa21b3a3bd8e3ddbb0f6803831cd32e"] },
-    ExpectedHashEntry { acoustic_id: 42, speaker_id: None, sha256_allowlist: &["996f272fd9072479e8c87cc81f63adb962f0396f1f5937cd38d756dc0b98c650"] },
-    ExpectedHashEntry { acoustic_id: 43, speaker_id: None, sha256_allowlist: &["7fe9c083595d1633c1f9a503c2eb7040739939668dcc3b4e8d13df0e8e390c81"] },
-    ExpectedHashEntry { acoustic_id: 43, speaker_id: Some(0), sha256_allowlist: &["17fe0e29052c4a80e2663eebb6f6e542469e7093b909dde6106f859fd85757cc"] },
-    ExpectedHashEntry { acoustic_id: 43, speaker_id: Some(3), sha256_allowlist: &["d90e02183d1e035af13f7736cc23f4124616c66df2faf18585c1a8d812e4929e"] },
-    ExpectedHashEntry { acoustic_id: 44, speaker_id: None, sha256_allowlist: &["a68a222d8ab0dcad4f0046d8874c2ec7319f1b68a551f4f868e5daf15aca9391"] },
-    ExpectedHashEntry { acoustic_id: 47, speaker_id: None, sha256_allowlist: &["2cdc87f9ddff9ea316068c547763e7b6931e7310f8c329c7abeb90979143c81d"] },
-    ExpectedHashEntry { acoustic_id: 47, speaker_id: Some(0), sha256_allowlist: &["f8727ef0078dc285f9e1b75c28990d5dc47459d77551d956af713dcaac1c0037"] },
-    ExpectedHashEntry { acoustic_id: 47, speaker_id: Some(3), sha256_allowlist: &["a4620523baca74e5db749b404773ec7a4a04c92411e44318aa17488e36555d94"] },
-    ExpectedHashEntry { acoustic_id: 48, speaker_id: None, sha256_allowlist: &["ec91f437c0c10b9f7028369d142cf62dc09a8645697e26a7aa599bbcd8ba151d"] },
-    ExpectedHashEntry { acoustic_id: 48, speaker_id: Some(0), sha256_allowlist: &["de501ba849906dd36ec9bb7d427c312647280bceda9a0c8cd345755aa29de848"] },
-    ExpectedHashEntry { acoustic_id: 48, speaker_id: Some(3), sha256_allowlist: &["470e448dfde22a5eb12444f3d609f727566058a418472a68046cdace46bd61f6"] },
+    ExpectedHashEntry { acoustic_id: 3, speaker_id: None, sha256_allowlist: &["ac5f050136eac767fffb269677c6e6245d94a3769da24446efce0c22f47bc34a"] },
+    ExpectedHashEntry { acoustic_id: 4, speaker_id: None, sha256_allowlist: &["277293c351cb38e038bd5e796590dfe74510c9f210685c105ea8f6e234111d98"] },
+    ExpectedHashEntry { acoustic_id: 5, speaker_id: None, sha256_allowlist: &["e5693abecec511127f6fbab72bdc4bfcb04e7574de0add9a8a2d6bddf01a21ef"] },
+    ExpectedHashEntry { acoustic_id: 6, speaker_id: None, sha256_allowlist: &["1565eebe76b45a013d2a4fee05f85ee042532fb99296d792cad0668d1761d3f4"] },
+    ExpectedHashEntry { acoustic_id: 7, speaker_id: None, sha256_allowlist: &["f8a131173b6354025009c9c14c804364a7ecaaab57e1b06823f9d93d3a660df8"] },
+    ExpectedHashEntry { acoustic_id: 8, speaker_id: None, sha256_allowlist: &["b824e524b0c68f563923271d1692a6f54fac0855bdd8782cc87b184dbc71a2c3"] },
+    ExpectedHashEntry { acoustic_id: 8, speaker_id: Some(0), sha256_allowlist: &["5b01a4c6ae841af08169637ca86b04ca8eff9bcbe96191d765fc06456f069907"] },
+    ExpectedHashEntry { acoustic_id: 8, speaker_id: Some(3), sha256_allowlist: &["199315f8478ca18b6a02f321257af376ae0e7cde385985689e8334c7a2e36226"] },
+    ExpectedHashEntry { acoustic_id: 9, speaker_id: None, sha256_allowlist: &["58da4f28a6cfdb0c8d9354249aaf50c5a2417cade9fd3cd587966b2069d2180a"] },
+    ExpectedHashEntry { acoustic_id: 9, speaker_id: Some(0), sha256_allowlist: &["2b6a6a09e64e2308d80c24de33719f3e2a395c095e38f11c4cd33f060a94c85b"] },
+    ExpectedHashEntry { acoustic_id: 9, speaker_id: Some(3), sha256_allowlist: &["40f655b085e9aeb8e99df2d245b76aaaf89c485103e778d135402b586a40989a"] },
+    ExpectedHashEntry { acoustic_id: 10, speaker_id: None, sha256_allowlist: &["2d9e797ae445d0e3c330afe4af4bac76677dd83e3012a0f53ac4d8b12ee82f08"] },
+    ExpectedHashEntry { acoustic_id: 12, speaker_id: None, sha256_allowlist: &["46d28a3cfb55834797f231429fa4c33129376f8bf55b2fd1a6e12d63c4bbfe61"] },
+    ExpectedHashEntry { acoustic_id: 13, speaker_id: None, sha256_allowlist: &["e136f977cdb416cba7ee8922dc0ec2e8678315b376426daa509c0ea60ceefddb"] },
+    ExpectedHashEntry { acoustic_id: 14, speaker_id: None, sha256_allowlist: &["ef98f3536a265480e26a13ebb2de21ed7c6d52b935dd255b99757d0444c2ecba"] },
+    ExpectedHashEntry { acoustic_id: 14, speaker_id: Some(0), sha256_allowlist: &["ee8a043587ff03bb5fbcdfbccb884eece7bdfaf237ada8b2e4af1596b772f8c1"] },
+    ExpectedHashEntry { acoustic_id: 14, speaker_id: Some(3), sha256_allowlist: &["3166bfdb1644bb56844327264be0feb849eb8ccdf5f445043d2453adea140a1f"] },
+    ExpectedHashEntry { acoustic_id: 15, speaker_id: None, sha256_allowlist: &["e2a1a87d082773c077b2f3e584e3b36a43f92d5b00ddaf2461ff49d12fa15149"] },
+    ExpectedHashEntry { acoustic_id: 15, speaker_id: Some(0), sha256_allowlist: &["e477851bb3f1b25bb917751d3b61d4b428a2d4ccff8622d21700c064ea69d1ce"] },
+    ExpectedHashEntry { acoustic_id: 15, speaker_id: Some(3), sha256_allowlist: &["0c4b96c2f8d43e25bf5afc411dd2e1dc122009fcdf0d6ebc56912ed8d712fb75"] },
+    ExpectedHashEntry { acoustic_id: 18, speaker_id: None, sha256_allowlist: &["66fa5c2ec8aa0f20b8a1e3c63825f9eede78ad618ce646fb138a4d7c9024e6ef"] },
+    ExpectedHashEntry { acoustic_id: 19, speaker_id: None, sha256_allowlist: &["ab0de303da75ac4da7e774e9ddcbb3104d2daadb566aa9bf87c6c3199c126153"] },
+    ExpectedHashEntry { acoustic_id: 19, speaker_id: Some(0), sha256_allowlist: &["f8fe7ede3eb9bfef21854c0551acd80b58ac436e2befa09421b96e5bea386c2a"] },
+    ExpectedHashEntry { acoustic_id: 19, speaker_id: Some(3), sha256_allowlist: &["0daa0d2c1e7aeffc7abb69e75d6c2aa1044e4709ffa2cb6a515acae81028d95d"] },
+    ExpectedHashEntry { acoustic_id: 20, speaker_id: None, sha256_allowlist: &["85d1b10678fba11027b7abadd4c2b29ee9d7feb569614d84545f4092f07f9cac"] },
+    ExpectedHashEntry { acoustic_id: 21, speaker_id: None, sha256_allowlist: &["8fca008842554c9efeb6c49d6fb154d44d61075eefa460cf8a364bf45939646b"] },
+    ExpectedHashEntry { acoustic_id: 21, speaker_id: Some(0), sha256_allowlist: &["64d5886250ab5373f83ffb27b44bdb518c4072aa67cc1c48ae057b0c9403a45f"] },
+    ExpectedHashEntry { acoustic_id: 21, speaker_id: Some(3), sha256_allowlist: &["eedb6b198b3f17230bc77cfafff639e66cb6d1b4a160f76156efe1e0f1cc8c04"] },
+    ExpectedHashEntry { acoustic_id: 22, speaker_id: None, sha256_allowlist: &["a00d98d1598acb9602a0bb66654d5731027515bc83a42c9b4f6e020557cee5e3"] },
+    ExpectedHashEntry { acoustic_id: 22, speaker_id: Some(0), sha256_allowlist: &["20d361bd2b6436c17fbdcf495c5ad37a368e449c803086f25436943b25a05776"] },
+    ExpectedHashEntry { acoustic_id: 22, speaker_id: Some(3), sha256_allowlist: &["d64e49154ccf0f853f1dbc1122c4ec6e63ee7e86a371130bca2a190b5c900fa3"] },
+    ExpectedHashEntry { acoustic_id: 23, speaker_id: None, sha256_allowlist: &["58a6b08636698561fe3fb818e9a950464770dada28399433392eded29e194e3e"] },
+    ExpectedHashEntry { acoustic_id: 23, speaker_id: Some(0), sha256_allowlist: &["c401c0ee36626c6729de1ddf010d39afe6733c07951ea5d7bb322bf65b54f493"] },
+    ExpectedHashEntry { acoustic_id: 23, speaker_id: Some(3), sha256_allowlist: &["dbf450980c417554c1da936326baf759b311959ae5cedd20934c1eeb5e6bf7ed"] },
+    ExpectedHashEntry { acoustic_id: 24, speaker_id: None, sha256_allowlist: &["4bc057c01ddd65607078148ef92aa9802cbc4e722f2c70bc91fae2bfd1a5f5f9"] },
+    ExpectedHashEntry { acoustic_id: 24, speaker_id: Some(0), sha256_allowlist: &["a40785043de6dcd3fc58c33e8c19004a53e5b4fc7bf56c6f9e9ec766ded8056a"] },
+    ExpectedHashEntry { acoustic_id: 24, speaker_id: Some(3), sha256_allowlist: &["c4349975583b4794de2f61886f26a76918d58aabff44c5f4c206960c0f2e5340"] },
+    ExpectedHashEntry { acoustic_id: 25, speaker_id: None, sha256_allowlist: &["9277caf98ed2abfacef646cb4e1bc969f3621277b2e36a7c17cdcd9d76ab02d9"] },
+    ExpectedHashEntry { acoustic_id: 25, speaker_id: Some(0), sha256_allowlist: &["cb62820cd408902c0935d053ad9a5bf0ccfa7f127f61cc06a3bee183b0ea9969"] },
+    ExpectedHashEntry { acoustic_id: 25, speaker_id: Some(3), sha256_allowlist: &["1bffc8d1f61176b1fa6e13cbc833df0db8230eca943353e149698f2610681e3a"] },
+    ExpectedHashEntry { acoustic_id: 26, speaker_id: None, sha256_allowlist: &["d3a1062016479edd57bfce2f7ef168934bb5440e14a5d4ce1299e9863a22b728"] },
+    ExpectedHashEntry { acoustic_id: 27, speaker_id: None, sha256_allowlist: &["dff6e0184f98ce1cae789700ebc5e20fd336665de862db1d361e7ad84ac3ca9e"] },
+    ExpectedHashEntry { acoustic_id: 27, speaker_id: Some(0), sha256_allowlist: &["44e1ba593df3bb1ab4773fad601a9748e7114e480f09c249a60f18e55fbb8fcb"] },
+    ExpectedHashEntry { acoustic_id: 27, speaker_id: Some(3), sha256_allowlist: &["d6eb8b3882c5d1d7e8b69e4feb41f286ca72700123fdf52f01431397ce0ff339"] },
+    ExpectedHashEntry { acoustic_id: 28, speaker_id: None, sha256_allowlist: &["b0969e254a2c3d1d89b9f06ffe6e222990e4e1970f472f900b9e5fad82bd8385"] },
+    ExpectedHashEntry { acoustic_id: 28, speaker_id: Some(0), sha256_allowlist: &["68343ff9c24c32b9cb3c0879ee40e11e5d065ef070111bd6199a87a211e3d420"] },
+    ExpectedHashEntry { acoustic_id: 28, speaker_id: Some(3), sha256_allowlist: &["0ebae0c7b7c0f76dde9a0a21055816d5f282806bfea756a66baeb9cb6b5ead4f"] },
+    ExpectedHashEntry { acoustic_id: 29, speaker_id: None, sha256_allowlist: &["b142144d578845f8e3a46b53a7f18feade390d2dfaba1335872b0ee3e4edb9e4"] },
+    ExpectedHashEntry { acoustic_id: 29, speaker_id: Some(0), sha256_allowlist: &["510ebe2570e57ce9e1c526a3fbe22eed29243fce4d04971289e8ad34927d88b2"] },
+    ExpectedHashEntry { acoustic_id: 29, speaker_id: Some(3), sha256_allowlist: &["32b9a03513784299ce1bffc1a4f4fa072c02793e548f9eeff827926d0ea0bcef"] },
+    ExpectedHashEntry { acoustic_id: 30, speaker_id: None, sha256_allowlist: &["58d50cef7978dc5e625de4cb0bac1afeaa035e5d4336f57e4e0161225ec7a2e6"] },
+    ExpectedHashEntry { acoustic_id: 30, speaker_id: Some(0), sha256_allowlist: &["764dbfa1f982e7b06358cdbdf65ac4240e938d8cf002740f753501eccd93a89b"] },
+    ExpectedHashEntry { acoustic_id: 30, speaker_id: Some(3), sha256_allowlist: &["1369b553d2e30c4a7a7ee79ea2fd64957abc718782d1fa58df252a40f58b6fee"] },
+    ExpectedHashEntry { acoustic_id: 31, speaker_id: None, sha256_allowlist: &["356ace9304ff675c560591307d40ee0c44b595c530f25c4b4b5018d7db893190"] },
+    ExpectedHashEntry { acoustic_id: 32, speaker_id: None, sha256_allowlist: &["ecc559c6174cfba7a326d6cbd88d244125906c152228d77f59096bdf51ec07aa"] },
+    ExpectedHashEntry { acoustic_id: 32, speaker_id: Some(0), sha256_allowlist: &["f165c3655af0ff8ab1632a05847ad26bfde2f9396463ba524811e5ddf8b7e9f4"] },
+    ExpectedHashEntry { acoustic_id: 32, speaker_id: Some(3), sha256_allowlist: &["5f8124bc3f4b756115a99b0ab2a5f14f9a13cf19a229863567cd2d570b402181"] },
+    ExpectedHashEntry { acoustic_id: 33, speaker_id: None, sha256_allowlist: &["5f835596181135d361d52d0239a8a95e551ef3e0befc98e5ec6bf578055dfa65"] },
+    ExpectedHashEntry { acoustic_id: 33, speaker_id: Some(0), sha256_allowlist: &["85bf99d8de0d5077b6a80059d54b70ca511239d3757f0891084d3ac6c3378ca6"] },
+    ExpectedHashEntry { acoustic_id: 33, speaker_id: Some(3), sha256_allowlist: &["a74c7b15344f56a040827ea161117750fdd2842c92c3d0aef7f179bd5251f38d"] },
+    ExpectedHashEntry { acoustic_id: 34, speaker_id: None, sha256_allowlist: &["6112b01fd38343fc3c2aa49e3fce24d91918840ca3d6a531c2b561335e33c899"] },
+    ExpectedHashEntry { acoustic_id: 34, speaker_id: Some(0), sha256_allowlist: &["6833a773ca3b12cde8ead2b175e941180bcf5737bacd2d02349c03ec62101d16"] },
+    ExpectedHashEntry { acoustic_id: 34, speaker_id: Some(3), sha256_allowlist: &["82c12cf00256f23cbc4e09922340376b16a5fa3f0daa367742a7b9d8ba7f5749"] },
+    ExpectedHashEntry { acoustic_id: 35, speaker_id: None, sha256_allowlist: &["8fbc4d4168232eaa7e3b2757f2504344fe29710f67c978d309d08a6a1cddbb0c"] },
+    ExpectedHashEntry { acoustic_id: 35, speaker_id: Some(0), sha256_allowlist: &["a6432dcac1c84be7eb2fce7657a7a2151bf6a0469c46695f1002584f14b1a14a"] },
+    ExpectedHashEntry { acoustic_id: 35, speaker_id: Some(3), sha256_allowlist: &["ecae8d7902af1d270f2edfce4ce6170e8ddfb6e9c85bed1b5a8da1d0be3f0ede"] },
+    ExpectedHashEntry { acoustic_id: 36, speaker_id: None, sha256_allowlist: &["a38c8f70a77f1514e0b919743aa9bbccc8177b4ab66aed24a367520687076cea"] },
+    ExpectedHashEntry { acoustic_id: 36, speaker_id: Some(0), sha256_allowlist: &["a9a34973539102e359dbce5efabe5aa2d16fb0b9e87a5c3cd0f53bc9df9f2bd0"] },
+    ExpectedHashEntry { acoustic_id: 36, speaker_id: Some(3), sha256_allowlist: &["a7bd3d123815e9382fedd7cd76fc22903fa765b7732ecea297949c518d0d5ca4"] },
+    ExpectedHashEntry { acoustic_id: 37, speaker_id: None, sha256_allowlist: &["1cd840a2a42eabafd14c094c81ddbb1987322bf899e6c5db526a14124233e7d3"] },
+    ExpectedHashEntry { acoustic_id: 38, speaker_id: None, sha256_allowlist: &["79779eb18d39b3ca63655efa8412469fe1e3a07508470832e7380b78598c2917"] },
+    ExpectedHashEntry { acoustic_id: 38, speaker_id: Some(0), sha256_allowlist: &["abbfde5155e9ef26377e144c608dbf063df40ef2d28d8c8313647317a8451aca"] },
+    ExpectedHashEntry { acoustic_id: 38, speaker_id: Some(3), sha256_allowlist: &["192f30ca85cd3a7553023c9651cdb9f4efd2a09f5b0fe06ff6827535fb38ace3"] },
+    ExpectedHashEntry { acoustic_id: 39, speaker_id: None, sha256_allowlist: &["a59dc16b5b101e7a05f4a6e42698008408b931672d1880b34b02c25ac12bae1c"] },
+    ExpectedHashEntry { acoustic_id: 39, speaker_id: Some(0), sha256_allowlist: &["24d74dc1d32d07a0a78e9eee2e6a6a4e25dc985662206cbdbcc02748522758ea"] },
+    ExpectedHashEntry { acoustic_id: 39, speaker_id: Some(3), sha256_allowlist: &["0de1c3e0fc99d82c1b2d0ba9fb0728f1445f0a3f5cbf24a16ed02382c957a05e"] },
+    ExpectedHashEntry { acoustic_id: 40, speaker_id: None, sha256_allowlist: &["81af2875321e0a89a84dc4eb7858581bba8ee4d0f2137f625ccb7f852a9e5500"] },
+    ExpectedHashEntry { acoustic_id: 40, speaker_id: Some(0), sha256_allowlist: &["c9ae00fc374367bed4ccc752de5db81fdc15b77542735a684188c0e7d64c1317"] },
+    ExpectedHashEntry { acoustic_id: 40, speaker_id: Some(3), sha256_allowlist: &["1bcfd88e1cf072d5726b59da7259e90286839c916c5e4f3e35884b8f27ddf5db"] },
+    ExpectedHashEntry { acoustic_id: 41, speaker_id: None, sha256_allowlist: &["373888a0e50efed75882110e5c258a3d3ab6679947f6663df3c47e5a2d34b65f"] },
+    ExpectedHashEntry { acoustic_id: 41, speaker_id: Some(0), sha256_allowlist: &["82e53acaf3e00afa4f41be77f0f4a4df0bf17f0120b1569c562e725b823d06ae"] },
+    ExpectedHashEntry { acoustic_id: 41, speaker_id: Some(3), sha256_allowlist: &["297b66c91cd2b72cb1f040025b988ec516b33c13922cf54756c34f50db88f836"] },
+    ExpectedHashEntry { acoustic_id: 42, speaker_id: None, sha256_allowlist: &["809d05f11fb7b3bd9d499fd6fd2fb5fff29d128e9a71c458caacd5c5bb40b376"] },
+    ExpectedHashEntry { acoustic_id: 43, speaker_id: None, sha256_allowlist: &["800fc193ddaf5d854c185d0bda4ae2b59b63efc441c8cdc4778304e01b132e34"] },
+    ExpectedHashEntry { acoustic_id: 43, speaker_id: Some(0), sha256_allowlist: &["3f0b1485768e330e95872fcc7367ca42119592309093a6581a3e66db079d9e6c"] },
+    ExpectedHashEntry { acoustic_id: 43, speaker_id: Some(3), sha256_allowlist: &["87480c38ac698a7370f94cb51c74f7bd72f7cc63e9941e0231b32ffe5d285f3e"] },
+    ExpectedHashEntry { acoustic_id: 44, speaker_id: None, sha256_allowlist: &["11c3bd265e9153d4173774a0babca3a2fe12c00c361fd97c9b53734be926d8fd"] },
+    ExpectedHashEntry { acoustic_id: 47, speaker_id: None, sha256_allowlist: &["5d7b5c785cc5c1a56140caa6c402e7c763fc31ea81838a68373a3f0580b9b1a9"] },
+    ExpectedHashEntry { acoustic_id: 47, speaker_id: Some(0), sha256_allowlist: &["548d855da5431e395a32a424e161cc24a47232f62f9f359a4626eb1bc88bced0"] },
+    ExpectedHashEntry { acoustic_id: 47, speaker_id: Some(3), sha256_allowlist: &["2c71db6bf83410ad89b851052d33386b3978006aba9b580ac77bcf8f56254314"] },
+    ExpectedHashEntry { acoustic_id: 48, speaker_id: None, sha256_allowlist: &["a2690b181df363e55527dd5c20151980dc6558b9e66fb185e489d79b832ad3a4"] },
+    ExpectedHashEntry { acoustic_id: 48, speaker_id: Some(0), sha256_allowlist: &["169ea5b3c141e56fa4057f608bd0a5aa978adeb6cab6b7b0f9429e6fe82931a2"] },
+    ExpectedHashEntry { acoustic_id: 48, speaker_id: Some(3), sha256_allowlist: &["812ad6c8005cdb8065998ad09a6e8061a06edc68a1adbb07ba23ed0b2b60da27"] },
 ];
 
 #[derive(Debug, Error)]
@@ -463,6 +463,30 @@ pub struct ThermalSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct VelocityMaskingSpec {
+    /// 3 cone-velocity limits in m/s (`VelocityLimit0..2`) interpolated across `mask_energy_db[0..3]`.
+    pub velocity_limits_m_s: [f64; 3],
+    /// 4 masking energy breakpoints in dB SPL (`MaskEnergy0..3`); above `[3]` velocity limiting is bypassed.
+    pub mask_energy_db: [f64; 4],
+    /// High-frequency masking detection band `[MaskBandMin, MaskBandMax]` in Hz.
+    pub mask_band_hz: [f64; 2],
+    /// Masking envelope attack time constant in seconds (`MaskAttack`).
+    pub mask_attack_s: f64,
+    /// Masking envelope release time constant in seconds (`MaskRelease`).
+    pub mask_release_s: f64,
+    /// Source driver channel index whose high-frequency acoustic output masks woofer rub-and-buzz
+    /// (same-side tweeter via `SystemNumber`, or own channel for full-range drivers).
+    pub source_channel: usize,
+    /// Acoustic sensitivity offset (dB SPL at 0 dBFS RMS in `mask_band_hz`).
+    pub spl_offset_db: f64,
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MechanicalSpec {
     pub rdc_ohms: f64,
     pub bl_tm: f64,
@@ -483,13 +507,22 @@ pub struct MechanicalSpec {
     /// Peak cone velocity limit in m/s (`0.0` disables velocity limiting).
     #[serde(default)]
     pub velocity_limit_m_s: f64,
-    /// Soft multiband velocity attenuation cap in dB (broadband emergency ceiling still prevents runaway).
+    /// Soft multiband velocity attenuation cap in dB (`MaxVelocityAttenuation`, e.g. `11.0 dB` on AID37).
     #[serde(default = "default_max_vel_atten_db")]
     pub max_velocity_attenuation_db: f64,
-    /// Multiband velocity protection band `[f_lo, f_hi]` Hz (resonance region, e.g. `[350, 1100]`).
+    /// Multiband velocity protection band `[f_lo, f_hi]` Hz (resonance region, e.g. `[280, 1450]`).
     #[serde(default = "default_vel_band_hz")]
     pub velocity_band_hz: [f64; 2],
-    /// Multiband displacement low-pass crossover frequency Hz (e.g. `220 Hz` on AID44).
+    /// Exempt energy below `velocity_band_hz[0]` from velocity detection (`VelocityIgnoreLowBand`).
+    #[serde(default)]
+    pub velocity_ignore_low_band: bool,
+    /// Exempt energy above `velocity_band_hz[1]` from velocity detection (`VelocityIgnoreHighBand`).
+    #[serde(default)]
+    pub velocity_ignore_high_band: bool,
+    /// Optional psychoacoustic masking curve relaxing `velocity_limit_m_s` under broadband audio.
+    #[serde(default)]
+    pub velocity_masking: Option<VelocityMaskingSpec>,
+    /// Multiband displacement low-pass crossover frequency Hz (e.g. `1140 Hz` on AID44).
     #[serde(default = "default_disp_band_hz")]
     pub displacement_band_hz: f64,
     /// Additive peak headroom reserved below `amplitude_limit` (`0.01585 = 10^(-36/20)`).
@@ -508,6 +541,12 @@ pub struct PowerRailSpec {
     pub hard_limits_w: [f64; 4],
     /// Maximum broadband power-rail attenuation in dB (e.g. `3.0`).
     pub max_attenuation_db: f64,
+    /// Boost/low-rail efficiency multiplier (`LowRailPowerRatio`, e.g. `1.124` on AID44).
+    #[serde(default = "default_one")]
+    pub low_rail_power_ratio: f64,
+    /// Per-channel amplifier idle rail draw in Watts (`LowRailIdlePower`, e.g. `0.018` on AID44).
+    #[serde(default)]
+    pub low_rail_idle_power_w: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -798,6 +837,12 @@ pub struct NormConfig {
     pub input_gain_db: f64,
     #[serde(default)]
     pub output_gain_db: f64,
+    #[serde(default)]
+    pub use_downward_ratio: bool,
+    #[serde(default)]
+    pub downward_ratio: f64,
+    #[serde(default)]
+    pub sidechain_lpf_hz: f64,
 }
 
 fn default_expected_reset() -> f64 {
@@ -1057,6 +1102,31 @@ impl DriverSafetySpec {
                     self.mechanical.velocity_limit_m_s
                 ),
             });
+        }
+        if let Some(mask) = &self.mechanical.velocity_masking {
+            if mask
+                .velocity_limits_m_s
+                .iter()
+                .any(|v| !v.is_finite() || *v <= 0.0)
+                || mask.mask_energy_db.iter().any(|e| !e.is_finite())
+                || !(mask.mask_energy_db[0] <= mask.mask_energy_db[1]
+                    && mask.mask_energy_db[1] <= mask.mask_energy_db[2]
+                    && mask.mask_energy_db[2] <= mask.mask_energy_db[3])
+                || !mask.mask_band_hz[0].is_finite()
+                || !mask.mask_band_hz[1].is_finite()
+                || mask.mask_band_hz[0] <= 0.0
+                || mask.mask_band_hz[1] <= mask.mask_band_hz[0]
+                || !mask.mask_attack_s.is_finite()
+                || mask.mask_attack_s <= 0.0
+                || !mask.mask_release_s.is_finite()
+                || mask.mask_release_s <= 0.0
+                || !mask.spl_offset_db.is_finite()
+            {
+                return Err(ConfigError::InvalidParam {
+                    field: format!("{}.mechanical.velocity_masking", self.name),
+                    detail: "invalid velocity_masking parameters".to_string(),
+                });
+            }
         }
         check_pos("amp.volts_full_scale", self.amp.volts_full_scale)?;
         check_pos("amp.r_min_ohms", self.amp.r_min_ohms)?;

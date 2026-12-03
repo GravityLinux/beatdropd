@@ -22,7 +22,9 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::{ConfigError, DriverSafetySpec, PowerRailSpec, SafetyConfig};
+use crate::config::{
+    ConfigError, DriverSafetySpec, PowerRailSpec, SafetyConfig, VelocityMaskingSpec,
+};
 use crate::excursion::ExcursionModel;
 use crate::thermal::{DriverThermalState, ThermalModel, ThermalSnapshot, ThermalTelemetry};
 
@@ -95,6 +97,42 @@ impl Filter2 {
         }
     }
 
+    /// 2nd-order Butterworth high-pass (`-3 dB` at `fc_hz`).
+    fn butterworth2_hp(fc_hz: f64, sr_hz: f64) -> Self {
+        let f = fc_hz.clamp(20.0, 0.45 * sr_hz);
+        let k = (PI * f / sr_hz).tan();
+        let k2 = k * k;
+        let sqrt2 = std::f64::consts::SQRT_2;
+        let norm = 1.0 / (1.0 + sqrt2 * k + k2);
+        Self {
+            b0: norm,
+            b1: -2.0 * norm,
+            b2: norm,
+            a1: 2.0 * (k2 - 1.0) * norm,
+            a2: (1.0 - sqrt2 * k + k2) * norm,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// 2nd-order Butterworth low-pass (`-3 dB` at `fc_hz`).
+    fn butterworth2_lp(fc_hz: f64, sr_hz: f64) -> Self {
+        let f = fc_hz.clamp(20.0, 0.45 * sr_hz);
+        let k = (PI * f / sr_hz).tan();
+        let k2 = k * k;
+        let sqrt2 = std::f64::consts::SQRT_2;
+        let norm = 1.0 / (1.0 + sqrt2 * k + k2);
+        Self {
+            b0: k2 * norm,
+            b1: 2.0 * k2 * norm,
+            b2: k2 * norm,
+            a1: 2.0 * (k2 - 1.0) * norm,
+            a2: (1.0 - sqrt2 * k + k2) * norm,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
     #[inline]
     fn step(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.z1;
@@ -106,12 +144,81 @@ impl Filter2 {
     }
 }
 
+/// Psychoacoustic rub-and-buzz velocity masker matching Apple `lsm2`'s
+/// `VelocityLimit0..2` / `MaskEnergy0..3` / `MaskBandMin..Max` / `SystemNumber` behavior.
+#[derive(Debug)]
+struct VelocityMasker {
+    source_channel: usize,
+    mask_hp1: Filter2,
+    mask_hp2: Filter2,
+    mask_lp: Filter2,
+    atk_coeff: f64,
+    rel_coeff: f64,
+    env_sq: f64,
+    spl_offset_db: f64,
+    v_limits: [f64; 3],
+    mask_energy_db: [f64; 4],
+}
+
+impl VelocityMasker {
+    fn new(spec: &VelocityMaskingSpec, sr_hz: f64) -> Self {
+        let f_lo = spec.mask_band_hz[0].clamp(500.0, 0.42 * sr_hz);
+        let f_hi = spec.mask_band_hz[1].clamp(f_lo * 1.1, 0.45 * sr_hz);
+        Self {
+            source_channel: spec.source_channel,
+            mask_hp1: Filter2::butterworth2_hp(f_lo, sr_hz),
+            mask_hp2: Filter2::butterworth2_hp(f_lo, sr_hz),
+            mask_lp: Filter2::butterworth2_lp(f_hi, sr_hz),
+            atk_coeff: (-1.0 / (sr_hz * spec.mask_attack_s.max(1e-4))).exp(),
+            rel_coeff: (-1.0 / (sr_hz * spec.mask_release_s.max(1e-4))).exp(),
+            env_sq: 0.0,
+            spl_offset_db: spec.spl_offset_db,
+            v_limits: spec.velocity_limits_m_s,
+            mask_energy_db: spec.mask_energy_db,
+        }
+    }
+
+    #[inline]
+    fn step_v_limit(&mut self, src_sample: f64) -> f64 {
+        let hp = self.mask_hp2.step(self.mask_hp1.step(src_sample));
+        let bp = self.mask_lp.step(hp);
+        let p = bp * bp;
+        let c = if p > self.env_sq {
+            self.atk_coeff
+        } else {
+            self.rel_coeff
+        };
+        self.env_sq = c * self.env_sq + (1.0 - c) * p;
+        let e_db = 10.0 * self.env_sq.max(1e-18).log10() + self.spl_offset_db;
+        let me = &self.mask_energy_db;
+        let vl = &self.v_limits;
+        if e_db <= me[0] {
+            vl[0]
+        } else if e_db <= me[1] {
+            let t = (e_db - me[0]) / (me[1] - me[0]).max(1e-6);
+            vl[0] * (vl[1] / vl[0]).powf(t)
+        } else if e_db <= me[2] {
+            let t = (e_db - me[1]) / (me[2] - me[1]).max(1e-6);
+            vl[1] * (vl[2] / vl[1]).powf(t)
+        } else if e_db < me[3] {
+            // Smoothly relax above VelocityLimit2 toward full unmasking at MaskEnergy3.
+            let t = (e_db - me[2]) / (me[3] - me[2]).max(1e-6);
+            let slope = (vl[2] / vl[1]).max(1.5);
+            vl[2] * slope.powf(2.0 * t)
+        } else {
+            f64::INFINITY
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PowerRailLimiter {
     enabled: bool,
     time_scales_s: [f64; 4],
     hard_limits_w: [f64; 4],
     min_soft_gain: f64,
+    low_rail_power_ratio: f64,
+    low_rail_idle_power_w: f64,
     ema_w: [f64; 4],
     gain: f64,
     attack_coeff_block_ref: f64,
@@ -131,6 +238,8 @@ impl PowerRailLimiter {
                 ],
                 hard_limits_w: s.hard_limits_w,
                 min_soft_gain: 10.0_f64.powf(-s.max_attenuation_db.abs() / 20.0),
+                low_rail_power_ratio: s.low_rail_power_ratio.max(0.1),
+                low_rail_idle_power_w: s.low_rail_idle_power_w.max(0.0),
                 ema_w: [0.0; 4],
                 gain: 1.0,
                 attack_coeff_block_ref: 0.010,  // 10 ms attack
@@ -141,6 +250,8 @@ impl PowerRailLimiter {
                 time_scales_s: [0.001, 0.1, 1.0, 60.0],
                 hard_limits_w: [1e6; 4],
                 min_soft_gain: 1.0,
+                low_rail_power_ratio: 1.0,
+                low_rail_idle_power_w: 0.0,
                 ema_w: [0.0; 4],
                 gain: 1.0,
                 attack_coeff_block_ref: 0.010,
@@ -149,10 +260,18 @@ impl PowerRailLimiter {
         }
     }
 
-    fn target_gain(&self, proposed_total_power_w: f64, dt_s: f64) -> f64 {
-        if !self.enabled || proposed_total_power_w <= 1e-9 {
+    #[inline]
+    fn rail_power_w(&self, load_power_w: f64, n_ch: usize) -> f64 {
+        self.low_rail_power_ratio * load_power_w + (n_ch as f64) * self.low_rail_idle_power_w
+    }
+
+    fn target_gain(&self, proposed_load_power_w: f64, n_ch: usize, dt_s: f64) -> f64 {
+        if !self.enabled || proposed_load_power_w <= 1e-9 {
             return 1.0;
         }
+        let idle_w = (n_ch as f64) * self.low_rail_idle_power_w;
+        let dyn_w = self.low_rail_power_ratio * proposed_load_power_w;
+        let proposed_rail_w = dyn_w + idle_w;
         let mut g_req = 1.0_f64;
         for k in 0..4 {
             let lim = self.hard_limits_w[k];
@@ -160,17 +279,14 @@ impl PowerRailLimiter {
                 continue;
             }
             let a = (-dt_s / self.time_scales_s[k]).exp();
-            let pred_w = a * self.ema_w[k] + (1.0 - a) * proposed_total_power_w;
+            let pred_w = a * self.ema_w[k] + (1.0 - a) * proposed_rail_w;
             if pred_w > lim {
                 let p_allow = ((lim - a * self.ema_w[k]).max(0.0)) / (1.0 - a).max(1e-9);
-                let p_eff = p_allow.min(lim);
-                let mut gk = (p_eff / proposed_total_power_w).max(0.0).sqrt();
-                // H6 fix: keep max_attenuation_db soft cap on transient windows (k=0,1),
-                // but allow unrestricted emergency rail protection on sustained windows (k=2,3)
-                // so a 2.5 W boost rail cannot be overloaded continuously at 6-12 W.
-                if k < 2 {
-                    gk = gk.max(self.min_soft_gain);
-                }
+                let p_eff_dyn = (p_allow.min(lim) - idle_w).max(0.0);
+                let gk = (p_eff_dyn / dyn_w)
+                    .max(0.0)
+                    .sqrt()
+                    .max(self.min_soft_gain);
                 if gk < g_req {
                     g_req = gk;
                 }
@@ -179,13 +295,14 @@ impl PowerRailLimiter {
         g_req.clamp(0.0, 1.0)
     }
 
-    fn update(&mut self, actual_total_power_w: f64, dt_s: f64) {
+    fn update(&mut self, actual_load_power_w: f64, n_ch: usize, dt_s: f64) {
         if !self.enabled || dt_s <= 0.0 {
             return;
         }
+        let actual_rail_w = self.rail_power_w(actual_load_power_w, n_ch);
         for k in 0..4 {
             let a = (-dt_s / self.time_scales_s[k]).exp();
-            self.ema_w[k] = a * self.ema_w[k] + (1.0 - a) * actual_total_power_w;
+            self.ema_w[k] = a * self.ema_w[k] + (1.0 - a) * actual_rail_w;
         }
     }
 }
@@ -252,16 +369,23 @@ struct DriverChannel {
     control_displacement: bool,
     control_velocity: bool,
     control_sample_peak: bool,
+    vel_limit_base: f64,
     vel_min_band_gain: f64,
+    rail_overhead_factor: f64,
     slow_release_s: f64,
     thermal: ThermalModel,
     excursion: ExcursionModel,
-    // Lookahead post-multiband preview filters + kinematics checker (C10 / H6 fix)
+    // Band-limited velocity detector + psychoacoustic masker (lsm2 IgnoreLow/HighBand + MaskEnergy)
+    vel_det_hp: Option<Filter2>,
+    vel_det_lp: Option<Filter2>,
+    vel_excursion: ExcursionModel,
+    vel_masker: Option<VelocityMasker>,
+    // Lookahead post-multiband preview filters + kinematics checker
     la_disp_lp1: Filter2,
     la_disp_lp2: Filter2,
     la_vel_bp: Filter2,
     la_post_excursion: ExcursionModel,
-    // Audio-path post-filter real-time feedback safety kinematics guard (H9 fix)
+    // Audio-path post-filter real-time feedback safety kinematics guard
     audio_post_excursion: ExcursionModel,
     // Audio-path multiband filters (single wide velocity notch: no 2x serial stacking)
     vel_bp: Filter2,
@@ -289,6 +413,7 @@ impl DriverChannel {
         let sr = sample_rate_hz as f64;
         let thermal = ThermalModel::new(spec, sample_rate_hz);
         let excursion = ExcursionModel::new(spec, sample_rate_hz);
+        let vel_excursion = ExcursionModel::new(spec, sample_rate_hz);
         let la_post_excursion = ExcursionModel::new(spec, sample_rate_hz);
         let audio_post_excursion = ExcursionModel::new(spec, sample_rate_hz);
 
@@ -301,17 +426,34 @@ impl DriverChannel {
             (f_lo * f_hi).sqrt()
         };
         let q_vel = (f_vel_center / (f_hi - f_lo).max(120.0)).clamp(0.65, 1.35);
-        let f_disp = spec.mechanical.displacement_band_hz.clamp(60.0, 600.0);
+        let f_disp = spec.mechanical.displacement_band_hz.clamp(60.0, 2000.0);
 
         let eff_amp = (spec.mechanical.amplitude_limit - spec.mechanical.pilot_headroom.max(0.0))
             .max(0.01);
         let vel_min_band_gain =
             10.0_f64.powf(-spec.mechanical.max_velocity_attenuation_db.abs() / 20.0);
         let slow_release_s = thermal.slow_release_s().max(0.1);
+        let rail_overhead_factor =
+            1.0 + spec.thermal.parasitic_r_ohms.max(0.0) / spec.mechanical.rdc_ohms.max(0.5);
 
         let vel_bp = Filter2::unit_bandpass(f_vel_center, q_vel, sr);
         let disp_lp1 = Filter2::first_order_lp(f_disp, sr);
         let disp_lp2 = Filter2::first_order_lp(f_disp, sr);
+        let vel_det_hp = if spec.mechanical.velocity_ignore_low_band {
+            Some(Filter2::butterworth2_hp(f_lo, sr))
+        } else {
+            None
+        };
+        let vel_det_lp = if spec.mechanical.velocity_ignore_high_band {
+            Some(Filter2::butterworth2_lp(f_hi, sr))
+        } else {
+            None
+        };
+        let vel_masker = spec
+            .mechanical
+            .velocity_masking
+            .as_ref()
+            .map(|m| VelocityMasker::new(m, sr));
 
         Self {
             name: spec.name.clone(),
@@ -322,10 +464,16 @@ impl DriverChannel {
             control_velocity: spec.mechanical.control_velocity
                 && spec.mechanical.velocity_limit_m_s > 0.0,
             control_sample_peak: spec.mechanical.control_sample_peak,
+            vel_limit_base: spec.mechanical.velocity_limit_m_s,
             vel_min_band_gain,
+            rail_overhead_factor,
             slow_release_s,
             thermal,
             excursion,
+            vel_det_hp,
+            vel_det_lp,
+            vel_excursion,
+            vel_masker,
             la_disp_lp1: disp_lp1,
             la_disp_lp2: disp_lp2,
             la_vel_bp: vel_bp,
@@ -494,6 +642,7 @@ impl SafetyEngine {
         // 1. C11 fix: predict thermal & power-rail load over the EXACT samples exiting
         //    `delay_buf` during this sub-block (taking max with incoming block power for strict
         //    conservatism so lookahead-synchronized square waves can never breach hard_limit_c).
+        let n_ch = self.channels.len();
         let dt_s = (n_frames as f64) / (self.sample_rate_hz as f64);
         let mut target_th_gains = [1.0_f64; MAX_SAFETY_CHANNELS];
         let mut group_th_min = [1.0_f64; MAX_SAFETY_CHANNELS];
@@ -506,7 +655,7 @@ impl SafetyEngine {
             let p_emit = ch.excursion.predict_block_power_w(&ch.emit_scratch, use_bemf);
             let p_inc = ch.excursion.predict_block_power_w(incoming, use_bemf);
             let p_pred = p_emit.max(p_inc);
-            total_proposed_w += p_pred;
+            total_proposed_w += p_pred * ch.rail_overhead_factor;
 
             let g_th = ch.thermal.target_gain(p_pred, dt_s);
             target_th_gains[c] = g_th;
@@ -523,7 +672,7 @@ impl SafetyEngine {
             }
         }
 
-        let target_pwr_gain = self.power_rail.target_gain(total_proposed_w, dt_s);
+        let target_pwr_gain = self.power_rail.target_gain(total_proposed_w, n_ch, dt_s);
         let pwr_tau = if target_pwr_gain < self.power_rail.gain {
             self.power_rail.attack_coeff_block_ref
         } else {
@@ -579,9 +728,14 @@ impl SafetyEngine {
             let mut sample_vel_gain = [1.0_f64; MAX_SAFETY_CHANNELS];
             let mut delayed = [0.0_f32; MAX_SAFETY_CHANNELS];
 
-            for (c, ch) in self.channels.iter_mut().enumerate() {
+            let mut in_frame = [0.0_f64; MAX_SAFETY_CHANNELS];
+            for c in 0..n_ch {
                 let raw = audio[c][offset + i];
-                let x_in = if raw.is_finite() { raw } else { 0.0 };
+                in_frame[c] = if raw.is_finite() { raw as f64 } else { 0.0 };
+            }
+
+            for (c, ch) in self.channels.iter_mut().enumerate() {
+                let x_in = in_frame[c] as f32;
 
                 // Update thermal gain first so mechanical limiters see the post-thermal/rail
                 // drive (Apple min() precedence: no double-cutting thermal into velocity/disp).
@@ -605,12 +759,35 @@ impl SafetyEngine {
                 let g_slow_pred = (ch.thermal_gain * g_pwr_pred).clamp(0.0, 1.0);
 
                 // Linear TS biquad runs on unscaled x_in; scale output ratios by g_slow_pred.
-                let (raw_ex_ratio, raw_vel_ratio) = ch.excursion.step_normalized_kinematics(x_in);
+                let (raw_ex_ratio, _) = ch.excursion.step_normalized_kinematics(x_in);
                 let ex_ratio = raw_ex_ratio * g_slow_pred;
-                let vel_ratio = raw_vel_ratio * g_slow_pred;
                 if ex_ratio > ch.last_peak_excursion_ratio {
                     ch.last_peak_excursion_ratio = ex_ratio;
                 }
+
+                // Velocity detection respects VelocityIgnoreLowBand / VelocityIgnoreHighBand
+                // and psychoacoustic masking (VelocityLimit0..2 / MaskEnergy0..3 / SystemNumber).
+                let mut vel_det_sig = in_frame[c];
+                if let Some(hp) = &mut ch.vel_det_hp {
+                    vel_det_sig = hp.step(vel_det_sig);
+                }
+                if let Some(lp) = &mut ch.vel_det_lp {
+                    vel_det_sig = lp.step(vel_det_sig);
+                }
+                let (_, raw_vel_m_s) = ch.vel_excursion.step_kinematics(vel_det_sig as f32);
+                let dyn_v_lim = match &mut ch.vel_masker {
+                    Some(masker) => {
+                        let src_idx = masker.source_channel.min(n_ch - 1);
+                        masker.step_v_limit(in_frame[src_idx])
+                    }
+                    None => ch.vel_limit_base,
+                };
+                let raw_vel_ratio = if ch.control_velocity && dyn_v_lim.is_finite() && dyn_v_lim > 0.0 {
+                    raw_vel_m_s.abs() / dyn_v_lim
+                } else {
+                    0.0
+                };
+                let vel_ratio = raw_vel_ratio * g_slow_pred;
                 if vel_ratio > ch.last_peak_velocity_ratio {
                     ch.last_peak_velocity_ratio = vel_ratio;
                 }
@@ -626,10 +803,9 @@ impl SafetyEngine {
                     1.0
                 };
 
-                // C10 & H6 fix: preview the multiband-filtered signal already scaled by g_slow_pred
-                // using the exact smoothed band gains applied in the audio path, and verify
-                // post-filter excursion/velocity. Any off-band or extreme overload slipping past
-                // the multiband shelf/notch triggers an instant broadband hard backup!
+                // Preview the multiband-filtered signal scaled by g_slow_pred to enforce hard
+                // post-filter excursion backup ONLY when `control_displacement` is enabled, and
+                // broadband velocity backup ONLY when band exemptions / masking are inactive.
                 let mut preview = (x_in as f64) * g_slow_pred;
                 if ch.control_displacement {
                     let lp1 = ch.la_disp_lp1.step(preview);
@@ -645,15 +821,16 @@ impl SafetyEngine {
                 let (post_ex_ratio, post_vel_ratio) =
                     ch.la_post_excursion.step_normalized_kinematics(preview as f32);
 
-                // Always run broadband excursion and velocity backup guards even when the
-                // multiband displacement/velocity shelves are disabled (`control_displacement=false`).
-                // (`post_vel_ratio` is 0.0 when `velocity_limit_m_s == 0.0`.)
-                let g_ex_backup = if post_ex_ratio > 0.98 {
+                let g_ex_backup = if ch.control_displacement && post_ex_ratio > 0.98 {
                     (0.95 / post_ex_ratio).min(1.0)
                 } else {
                     1.0
                 };
-                let g_vel_backup = if post_vel_ratio > 0.98 {
+                let vel_broadband_backup = ch.control_velocity
+                    && ch.vel_det_hp.is_none()
+                    && ch.vel_det_lp.is_none()
+                    && ch.vel_masker.is_none();
+                let g_vel_backup = if vel_broadband_backup && post_vel_ratio > 0.98 {
                     (0.95 / post_vel_ratio).min(1.0)
                 } else {
                     1.0
@@ -759,15 +936,20 @@ impl SafetyEngine {
                 }
 
                 let mut y_f64 = sig * g_bb;
-                // H9 fix: real-time post-filter audio-path kinematics guard catches any
-                // shelf-shoulder release mismatch or excursions when multiband shelf is off.
-                {
+                // Real-time post-filter audio-path kinematics guard — strictly gated on
+                // enabled mechanical controls so unused/stale OL_disp placeholders on spp3/atsp
+                // and band-exempt lsm2 frequencies are never clamped.
+                let vel_broadband_backup = ch.control_velocity
+                    && ch.vel_det_hp.is_none()
+                    && ch.vel_det_lp.is_none()
+                    && ch.vel_masker.is_none();
+                if ch.control_displacement || vel_broadband_backup {
                     let (ax, av) = ch.audio_post_excursion.peek_normalized_kinematics(y_f64 as f32);
                     let mut g_fb = 1.0_f64;
-                    if ax > 0.98 {
+                    if ch.control_displacement && ax > 0.98 {
                         g_fb = g_fb.min(0.95 / ax);
                     }
-                    if av > 0.98 {
+                    if vel_broadband_backup && av > 0.98 {
                         g_fb = g_fb.min(0.95 / av);
                     }
                     if g_fb < 1.0 {
@@ -798,7 +980,7 @@ impl SafetyEngine {
             let p_post = ch
                 .excursion
                 .consume_post_block_power_w(&ch.out_scratch, ch.thermal.use_back_emf_power());
-            actual_total_w += p_post;
+            actual_total_w += p_post * ch.rail_overhead_factor;
             let mut sum_sq = 0.0_f64;
             for &s in &ch.out_scratch {
                 let x = if s.is_finite() { s as f64 } else { 0.0 };
@@ -820,16 +1002,18 @@ impl SafetyEngine {
             if !telem.vi_fallback_active {
                 if let Some(r_live) = telem.last_measured_r_ohms {
                     ch.excursion.update_closed_loop_rdc(r_live);
+                    ch.vel_excursion.update_closed_loop_rdc(r_live);
                     ch.la_post_excursion.update_closed_loop_rdc(r_live);
                     ch.audio_post_excursion.update_closed_loop_rdc(r_live);
                 }
             } else {
                 ch.excursion.reset_cold_rdc();
+                ch.vel_excursion.reset_cold_rdc();
                 ch.la_post_excursion.reset_cold_rdc();
                 ch.audio_post_excursion.reset_cold_rdc();
             }
         }
-        self.power_rail.update(actual_total_w, dt_s);
+        self.power_rail.update(actual_total_w, n_ch, dt_s);
     }
 
     /// Advance thermal and power-rail cooldown during muted/idle periods by an explicit
@@ -839,13 +1023,15 @@ impl SafetyEngine {
             return;
         }
         let dt = dt_s.min(1.0);
+        let n_ch = self.channels.len();
         for ch in &mut self.channels {
             ch.thermal.update_block_with_power(dt, 0.0, None);
             ch.excursion.reset_cold_rdc();
+            ch.vel_excursion.reset_cold_rdc();
             ch.la_post_excursion.reset_cold_rdc();
             ch.audio_post_excursion.reset_cold_rdc();
         }
-        self.power_rail.update(0.0, dt);
+        self.power_rail.update(0.0, n_ch, dt);
     }
 
     #[allow(dead_code)]

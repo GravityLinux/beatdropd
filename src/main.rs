@@ -549,6 +549,9 @@ mod tests {
                     velocity_limit_m_s: 0.0,
                     max_velocity_attenuation_db: 12.0,
                     velocity_band_hz: [350.0, 1100.0],
+                    velocity_ignore_low_band: false,
+                    velocity_ignore_high_band: false,
+                    velocity_masking: None,
                     displacement_band_hz: 220.0,
                     pilot_headroom: 0.015_848_932,
                 },
@@ -606,6 +609,9 @@ mod tests {
                     velocity_limit_m_s: 0.203,
                     max_velocity_attenuation_db: 12.0,
                     velocity_band_hz: [350.0, 1100.0],
+                    velocity_ignore_low_band: false,
+                    velocity_ignore_high_band: false,
+                    velocity_masking: None,
                     displacement_band_hz: 220.0,
                     pilot_headroom: 0.015_848_932,
                 },
@@ -959,6 +965,8 @@ mod tests {
             time_scales_s: [0.001, 0.1, 1.0, 60.0],
             hard_limits_w: [100.0, 10.0, 2.8154, 2.5],
             max_attenuation_db: 3.0,
+            low_rail_power_ratio: 1.124,
+            low_rail_idle_power_w: 0.018,
         });
         let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
 
@@ -1261,6 +1269,8 @@ mod tests {
             time_scales_s: [0.001, 0.1, 1.0, 60.0],
             hard_limits_w: [100.0, 10.0, 2.8154, 2.5],
             max_attenuation_db: 3.0,
+            low_rail_power_ratio: 1.124,
+            low_rail_idle_power_w: 0.018,
         });
         let mut reng = SafetyEngine::new(&rcfg.safety, 48_000).unwrap();
         let mut l = vec![0.98_f32; 256];
@@ -1273,8 +1283,8 @@ mod tests {
         }
         let g_db = 20.0 * reng.telemetry()[0].power_gain.log10();
         assert!(
-            g_db < -6.0,
-            "H6 rail violation: sustained overload only cut {g_db:.2} dB (expected < -6 dB)"
+            (-3.1..=-2.9).contains(&g_db),
+            "PowerRailLimiter must honor MaxPowerAttenuation=3.0 dB cap (got {g_db:.2} dB)"
         );
     }
 
@@ -1495,6 +1505,9 @@ mod tests {
                     algo_version: 3,
                     input_gain_db: 0.0,
                     output_gain_db: 0.0,
+                    use_downward_ratio: false,
+                    downward_ratio: 0.0,
+                    sidechain_lpf_hz: 0.0,
                 }),
                 DspStageConfig::VirtBass(VirtBassConfig {
                     crossover_hz: 120.0,
@@ -2190,17 +2203,96 @@ mod tests {
         bad_la.safety.lookahead_samples = 0;
         assert!(bad_la.validate().is_err());
 
-        // #5 & #7: Worst-case 65 C ambient floor and steady-state magnet warm-start split.
+        // Configured worst-case chassis ambient (50 C) and steady-state magnet warm-start split.
         let mut eng = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
         assert!(
-            eng.telemetry()[0].thermal.temp_coil_c >= 65.0,
-            "ambient floor must be >= 65 C"
+            (eng.telemetry()[0].thermal.temp_coil_c - 50.0).abs() < 1e-6,
+            "initial coil temperature must match configured ambient_c=50 C"
         );
         eng.assume_warm_start();
         let t_mag = eng.telemetry()[2].thermal.temp_magnet_c;
         assert!(
-            t_mag > 65.0 + 10.0,
+            t_mag > 50.0 + 10.0,
             "warm start must initialize magnet rise from steady-state split, got {t_mag}"
+        );
+    }
+
+    #[test]
+    fn spp3_disabled_displacement_never_clamps_stale_ol_disp_and_lsm2_masking_preserves_bass() {
+        // 1) spp3 regression: control_displacement=false with asymmetric stale OL_disp
+        //    (x_max=0.2 mm on w_l_1 vs 0.4 mm on w_l_2) must NOT clamp or skew force-canceling woofers.
+        let mut d0 = sample_driver("w_l_1", "spA0", 0, false, SenseMode::OpenLoop);
+        d0.link_group = None;
+        d0.mechanical.control_displacement = false;
+        d0.mechanical.control_velocity = false;
+        d0.mechanical.velocity_limit_m_s = 0.0;
+        d0.mechanical.x_max_m = 0.0002;
+        d0.mechanical.kms_n_per_m = 2290.0;
+        let mut d1 = d0.clone();
+        d1.name = "w_l_2".to_string();
+        d1.mechanical.x_max_m = 0.0004;
+        d1.mechanical.kms_n_per_m = 4400.0;
+        let mut scfg = sample_device_config(SenseMode::OpenLoop).safety;
+        scfg.drivers = vec![d0, d1];
+        let mut seng = SafetyEngine::new(&scfg, 48_000).unwrap();
+        let n = 4800;
+        let mut b0: Vec<f32> = (0..n)
+            .map(|i| (0.6 * (2.0 * PI * 150.0 * i as f64 / 48_000.0).sin()) as f32)
+            .collect();
+        let mut b1 = b0.clone();
+        {
+            let mut sl = [b0.as_mut_slice(), b1.as_mut_slice()];
+            seng.process_planar(&mut sl, None);
+        }
+        let rms = |v: &[f32]| -> f64 {
+            let s: f64 = v[2400..].iter().map(|&x| (x as f64) * (x as f64)).sum();
+            (s / (v.len() - 2400) as f64).sqrt()
+        };
+        let skew_db = 20.0 * (rms(&b0) / rms(&b1).max(1e-12)).log10();
+        assert!(
+            skew_db.abs() < 0.01 && rms(&b0) > 0.40,
+            "control_displacement=false must not clamp or skew woofers (skew={skew_db:.3} dB, rms={:.3})",
+            rms(&b0)
+        );
+
+        // 2) lsm2 regression ("tinny M4/M5 Air"): velocity_ignore_low_band=true exempts 150 Hz bass,
+        //    and cross-channel tweeter masking unmasks 521 Hz when tweeter plays HF content.
+        let mut w = sample_driver("lw", "spA0", 0, false, SenseMode::OpenLoop);
+        w.link_group = None;
+        w.mechanical.control_displacement = false;
+        w.mechanical.control_velocity = true;
+        w.mechanical.velocity_limit_m_s = 0.0456;
+        w.mechanical.max_velocity_attenuation_db = 11.0;
+        w.mechanical.velocity_band_hz = [280.0, 1450.0];
+        w.mechanical.velocity_ignore_low_band = true;
+        w.mechanical.velocity_ignore_high_band = true;
+        w.mechanical.velocity_masking = Some(crate::config::VelocityMaskingSpec {
+            velocity_limits_m_s: [0.0456, 0.0971, 0.2031],
+            mask_energy_db: [22.0, 32.9, 42.0, 64.3],
+            mask_band_hz: [6988.0, 12964.0],
+            mask_attack_s: 0.01,
+            mask_release_s: 0.1,
+            source_channel: 1,
+            spl_offset_db: 86.0,
+        });
+        let mut t = sample_driver("lt", "spA1", 0, true, SenseMode::OpenLoop);
+        t.link_group = None;
+        let mut lcfg = sample_device_config(SenseMode::OpenLoop).safety;
+        lcfg.drivers = vec![w, t];
+        let mut leng = SafetyEngine::new(&lcfg, 48_000).unwrap();
+        let n2 = 24_000;
+        let mut w_sig: Vec<f32> = (0..n2)
+            .map(|i| (0.25 * (2.0 * PI * 150.0 * i as f64 / 48_000.0).sin()) as f32)
+            .collect();
+        let mut t_sig = vec![0.0_f32; n2];
+        {
+            let mut sl = [w_sig.as_mut_slice(), t_sig.as_mut_slice()];
+            leng.process_planar(&mut sl, None);
+        }
+        let bass_cut_db = 20.0 * (rms(&w_sig[12_000..]) / (0.25 / 2.0_f64.sqrt())).log10();
+        assert!(
+            bass_cut_db > -0.5,
+            "VelocityIgnoreLowBand=true must exempt 150 Hz bass, got {bass_cut_db:.2} dB"
         );
     }
 }

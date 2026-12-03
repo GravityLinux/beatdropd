@@ -118,6 +118,59 @@ fn sos_eval_freq(sos: &[Biquad], fq: f64, sr: f64) -> (f64, f64) {
     (re, im)
 }
 
+fn vicanek_peaking_coeffs(f0: f64, q: f64, gain_db: f64, sr: f64) -> ([f64; 3], [f64; 3]) {
+    if gain_db.abs() < 1e-6 {
+        return ([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    }
+    let f = f0.clamp(5.0, 0.49 * sr);
+    let g = 10.0_f64.powf(gain_db / 20.0);
+    let g_sqrt = g.sqrt();
+    let q_eff = q.max(0.05);
+    let w0 = 2.0 * PI * f / sr;
+    let d_a = 1.0 / (2.0 * q_eff * g_sqrt);
+    let e = (-d_a * w0).exp();
+    let a1 = if d_a <= 1.0 {
+        -2.0 * e * ((1.0 - d_a * d_a).sqrt() * w0).cos()
+    } else {
+        -2.0 * e * ((d_a * d_a - 1.0).sqrt() * w0).cosh()
+    };
+    let a2 = (-2.0 * d_a * w0).exp();
+
+    let s = (0.5 * w0).sin();
+    let phi1 = s * s;
+    let phi0 = 1.0 - phi1;
+    let phi2 = 4.0 * phi0 * phi1;
+    if phi2 < 1e-12 {
+        return rbj_peaking_coeffs(f0, q, gain_db, sr);
+    }
+
+    let cap_a0 = (1.0 + a1 + a2).powi(2);
+    let cap_a1 = (1.0 - a1 + a2).powi(2);
+    let cap_a2 = -4.0 * a2;
+
+    let r = PI / w0;
+    let r_term = (1.0 - r * r).powi(2);
+    let num_nyq = r_term + (r * g_sqrt / q_eff).powi(2);
+    let den_nyq = r_term + (r / (q_eff * g_sqrt)).powi(2);
+
+    let cap_b0 = cap_a0;
+    let cap_b1 = cap_a1 * (num_nyq / den_nyq.max(1e-18));
+    let r_w0 = (cap_a0 * phi0 + cap_a1 * phi1 + cap_a2 * phi2) * g * g;
+    let cap_b2 = (r_w0 - cap_b0 * phi0 - cap_b1 * phi1) / phi2;
+
+    let sqrt_b0 = cap_b0.max(0.0).sqrt();
+    let sqrt_b1 = cap_b1.max(0.0).sqrt();
+    let w = 0.5 * (sqrt_b0 + sqrt_b1);
+    let disc = w * w + cap_b2;
+    if disc < 0.0 || w <= 1e-12 {
+        return rbj_peaking_coeffs(f0, q, gain_db, sr);
+    }
+    let b0 = 0.5 * (w + disc.sqrt());
+    let b1 = 0.5 * (sqrt_b0 - sqrt_b1);
+    let b2 = -cap_b2 / (4.0 * b0);
+    ([b0, b1, b2], [1.0, a1, a2])
+}
+
 fn rbj_peaking_coeffs(f0: f64, q: f64, gain_db: f64, sr: f64) -> ([f64; 3], [f64; 3]) {
     let f = f0.clamp(5.0, 0.49 * sr);
     let a_lin = 10.0_f64.powf(gain_db / 40.0);
@@ -391,6 +444,7 @@ impl Fir1D {
 struct Stage01Norm {
     delays: Vec<DelayLine>,
     sc_hpf: Vec<Biquad>,
+    sc_lpf: Vec<Option<Biquad>>,
     in_gain: f64,
     out_gain: f64,
     target_lkfs: f64,
@@ -412,7 +466,16 @@ impl Stage01Norm {
     fn new(cfg: &NormConfig, n_ch: usize, sr: f64) -> Self {
         let ch = n_ch.max(1);
         let hpf = butterworth_sections(cfg.sidechain_hpf_hz.max(20.0), 2, true, sr)[0];
-        let dn_slope = if cfg.downwards_range_db > 0.0 {
+        let lpf = if cfg.sidechain_lpf_hz > 100.0 && cfg.sidechain_lpf_hz < 0.48 * sr {
+            Some(butterworth_sections(cfg.sidechain_lpf_hz, 2, false, sr)[0])
+        } else {
+            None
+        };
+        let dn_slope = if cfg.algo_version == 1 {
+            0.0
+        } else if cfg.use_downward_ratio && cfg.downward_ratio > 1.0 {
+            (1.0 - 1.0 / cfg.downward_ratio).clamp(0.0, 1.0)
+        } else if cfg.downwards_range_db > 0.0 {
             0.17 * (cfg.downwards_range_db / 10.0)
         } else {
             0.0
@@ -422,7 +485,11 @@ impl Stage01Norm {
         } else {
             0.0
         };
-        let dn_cap = cfg.downwards_range_db.abs().max(10.0);
+        let dn_cap = if cfg.algo_version == 1 {
+            0.0
+        } else {
+            cfg.downwards_range_db.abs().max(10.0)
+        };
         let (l_est, g_cur) = match cfg.algo_version {
             1 => (-60.0, cfg.max_gain_db),
             2 => (
@@ -441,6 +508,7 @@ impl Stage01Norm {
                 .map(|_| DelayLine::new(cfg.lookahead_samples))
                 .collect(),
             sc_hpf: vec![hpf; ch],
+            sc_lpf: vec![lpf; ch],
             in_gain: db_to_lin(cfg.input_gain_db),
             out_gain: db_to_lin(cfg.output_gain_db),
             target_lkfs: cfg.target_lkfs,
@@ -470,7 +538,10 @@ impl Stage01Norm {
             let mut p_sum = 0.0_f64;
             for c in 0..n_ch {
                 let x = (channels[c][i] as f64) * self.in_gain;
-                let s = self.sc_hpf[c].step(x);
+                let mut s = self.sc_hpf[c].step(x);
+                if let Some(lpf) = &mut self.sc_lpf[c] {
+                    s = lpf.step(s);
+                }
                 p_sum += s * s;
                 channels[c][i] = x as f32;
             }
@@ -694,14 +765,7 @@ impl ActiveToneSlot {
         });
         let base_chain = build_static_chain(&cfg, cfg.freq_hz, cfg.gain_db, sr);
         let chains = (0..n_ch).map(|_| base_chain.clone()).collect();
-        let sc_chain = match cfg.filter_type {
-            ToneFilterType::DynamicLowShelf => butterworth_sections(cfg.freq_hz, 2, false, sr),
-            ToneFilterType::DynamicHighShelf => butterworth_sections(cfg.freq_hz, 2, true, sr),
-            _ => {
-                let (b, a) = rbj_bandpass_coeffs(cfg.freq_hz, cfg.q.max(0.5), sr);
-                vec![Biquad::from_coeffs(b, a)]
-            }
-        };
+        let sc_chain: Vec<Biquad> = Vec::new();
         let atk_ms = cfg.attack_ms.unwrap_or(50.0).max(1.0);
         let rel_ms = cfg.release_ms.unwrap_or(150.0).max(5.0);
         Self {
@@ -778,7 +842,7 @@ fn build_static_chain(cfg: &ToneSlotConfig, f_hz: f64, g_db: f64, sr: f64) -> Ve
             vec![Biquad::from_coeffs([g, 0.0, 0.0], [1.0, 0.0, 0.0])]
         }
         ToneFilterType::Peaking | ToneFilterType::DynamicPeaking => {
-            let (b, a) = rbj_peaking_coeffs(f_hz, cfg.q, g_db, sr);
+            let (b, a) = vicanek_peaking_coeffs(f_hz, cfg.q, g_db, sr);
             vec![Biquad::from_coeffs(b, a)]
         }
         ToneFilterType::BandShelf => {
@@ -1637,15 +1701,19 @@ impl Stage10ResonanceComp {
         }
     }
 
-    fn process(&mut self, channels: &mut [&mut [f32]]) {
+    fn process(&mut self, channels: &mut [&mut [f32]], apply_delay: bool) {
         for (c, ch) in channels.iter_mut().enumerate() {
             if (self.channel_mask & (1 << c)) == 0 {
                 continue;
             }
             for s in ch.iter_mut() {
-                let x = match &mut self.delays[c] {
-                    Some(d) => d.step(*s),
-                    None => *s,
+                let x = if apply_delay {
+                    match &mut self.delays[c] {
+                        Some(d) => d.step(*s),
+                        None => *s,
+                    }
+                } else {
+                    *s
                 };
                 *s = self.biquads[c].step(x as f64) as f32;
             }
@@ -2437,8 +2505,9 @@ impl SpeakerPipeline {
                     let refs: Vec<&[f32]> = out_drivers.iter().map(|v| &v[..]).collect();
                     cb("09_ControlFreak", &refs);
                 }
+                let apply_delay = !self.protection_enabled;
                 for res in stage10_resonance.iter_mut() {
-                    res.process(out_drivers);
+                    res.process(out_drivers, apply_delay);
                 }
             }
             PipelineBackend::Generic { stages } => {
@@ -2522,8 +2591,9 @@ impl SpeakerPipeline {
                                 GenericStage::Buzz(s) => s.process(sl),
                                 GenericStage::LowFlow(s) => s.process(sl),
                                 GenericStage::LsmResonators(list) => {
+                                    let apply_delay = !self.protection_enabled;
                                     for res in list.iter_mut() {
-                                        res.process(sl);
+                                        res.process(sl, apply_delay);
                                     }
                                 }
                                 GenericStage::Route(_) | GenericStage::Matrix(_) => unreachable!(),
