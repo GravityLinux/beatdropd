@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{DriverSafetySpec, SenseMode};
 
+/// Minimum worst-case chassis ambient temperature floor (°C) assumed when no live enclosure
+/// thermistor is available (guards against hot laptop chassis exceeding nominal 46-50 °C tuning).
+pub const MIN_WORST_CASE_AMBIENT_C: f64 = 50.0;
 /// Minimum low-frequency RMS current (A) required before trusting live R_dc estimation.
 const MIN_IMPEDANCE_I_RMS_A: f64 = 0.025;
 /// Minimum squared V/I coherence required to accept a closed-loop R_dc measurement.
@@ -139,7 +142,7 @@ impl ThermalModel {
     pub fn new(spec: &DriverSafetySpec, sample_rate_hz: u32) -> Self {
         let (r_ref_ohms, t_ref_c, calibrated) = spec.effective_calibration();
         let (soft_limit_c, hard_limit_c) = spec.effective_limits_c();
-        let ambient_c = spec.thermal.ambient_c;
+        let ambient_c = spec.thermal.ambient_c.max(MIN_WORST_CASE_AMBIENT_C);
         let alpha_at_tref =
             spec.thermal.alpha_20c / (1.0 + spec.thermal.alpha_20c * (t_ref_c - 20.0));
         let sr = sample_rate_hz.max(8000) as f64;
@@ -233,11 +236,12 @@ impl ThermalModel {
     fn warm_start_rises(&self) -> (f64, f64) {
         let headroom = (self.soft_limit_c - self.ambient_c).max(10.0);
         // Use the steady-state thermal resistance split so the slow magnet node is not
-        // underestimated after a quick reboot following sustained playback.
+        // underestimated after a quick reboot following sustained playback, starting right
+        // at soft_limit_c (100% of headroom) rather than below it.
         let r_sum = (self.r_coil + self.r_magnet).max(1e-6);
         let mag_frac = (self.r_magnet / r_sum).clamp(0.35, 0.85);
         let coil_frac = (1.0 - mag_frac).max(0.15);
-        (0.90 * coil_frac * headroom, 0.90 * mag_frac * headroom)
+        (coil_frac * headroom, mag_frac * headroom)
     }
 
     pub fn state(&self) -> DriverThermalState {

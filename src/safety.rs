@@ -651,7 +651,9 @@ impl SafetyEngine {
         for (c, ch) in self.channels.iter_mut().enumerate() {
             let incoming = &audio[c][offset..offset + n_frames];
             ch.populate_emit_scratch(incoming);
-            let use_bemf = ch.thermal.use_back_emf_power();
+            // Only subtract coupled back-EMF power when mechanical displacement parameters
+            // are active; placeholder Thiele-Small resonance must never under-count heating.
+            let use_bemf = ch.control_displacement && ch.thermal.use_back_emf_power();
             let p_emit = ch.excursion.predict_block_power_w(&ch.emit_scratch, use_bemf);
             let p_inc = ch.excursion.predict_block_power_w(incoming, use_bemf);
             let p_pred = p_emit.max(p_inc);
@@ -977,9 +979,10 @@ impl SafetyEngine {
         // 3. Advance thermal models & 4-timescale power rail using actual post-limiter output.
         let mut actual_total_w = 0.0_f64;
         for (c, ch) in self.channels.iter_mut().enumerate() {
+            let use_bemf = ch.control_displacement && ch.thermal.use_back_emf_power();
             let p_post = ch
                 .excursion
-                .consume_post_block_power_w(&ch.out_scratch, ch.thermal.use_back_emf_power());
+                .consume_post_block_power_w(&ch.out_scratch, use_bemf);
             actual_total_w += p_post * ch.rail_overhead_factor;
             let mut sum_sq = 0.0_f64;
             for &s in &ch.out_scratch {

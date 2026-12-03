@@ -1194,12 +1194,22 @@ impl DriverSafetySpec {
         } else {
             0.0
         };
-        let hard = (self.thermal.hard_limit_c - margin).max(self.thermal.ambient_c + 5.0);
+        let eff_ambient = self
+            .thermal
+            .ambient_c
+            .max(crate::thermal::MIN_WORST_CASE_AMBIENT_C);
+        let hard = (self.thermal.hard_limit_c - margin).max(eff_ambient + 5.0);
         let soft = (self.thermal.soft_limit_c - margin)
-            .max(self.thermal.ambient_c + 2.0)
+            .max(eff_ambient + 2.0)
             .min(hard - 1.0);
         (soft, hard)
     }
+}
+
+/// Returns true if a driver name explicitly identifies a tweeter.
+pub fn is_tweeter_name(name: &str) -> bool {
+    let lc = name.to_ascii_lowercase();
+    lc.starts_with("t_") || lc == "lt" || lc == "rt" || lc.contains("tweeter")
 }
 
 fn validate_biquad_poles(field: &str, a: [f64; 3]) -> Result<(), ConfigError> {
@@ -1222,6 +1232,70 @@ fn validate_biquad_poles(field: &str, a: [f64; 3]) -> Result<(), ConfigError> {
 }
 
 impl DeviceConfig {
+    /// Trace per-channel high-pass filter protection (`freq_hz >= min_hz`) through
+    /// `dsp.stages` (propagating through `Route` and `Matrix` stages). An output channel
+    /// is marked true iff every non-zero signal path feeding it has passed an active
+    /// `HighPass` or `ResonantHighPass` slot at or above `min_hz`.
+    pub fn dsp_hpf_channel_mask(&self, min_hz: f64) -> Vec<bool> {
+        let mut hpf = vec![false; self.input_channels];
+        for st in &self.dsp.stages {
+            match st {
+                DspStageConfig::Route(r) => {
+                    let mut next = Vec::with_capacity(r.outputs.len());
+                    for taps in &r.outputs {
+                        let mut has_active = false;
+                        let mut all_hpf = true;
+                        for tap in taps {
+                            if tap.gain.abs() > 1e-12 {
+                                has_active = true;
+                                if !hpf.get(tap.src).copied().unwrap_or(false) {
+                                    all_hpf = false;
+                                }
+                            }
+                        }
+                        next.push(!has_active || all_hpf);
+                    }
+                    hpf = next;
+                }
+                DspStageConfig::Matrix(m) => {
+                    let mut next = Vec::with_capacity(m.matrix.len());
+                    for row in &m.matrix {
+                        let mut has_active = false;
+                        let mut all_hpf = true;
+                        for (src, &g) in row.iter().enumerate() {
+                            if g.abs() > 1e-12 {
+                                has_active = true;
+                                if !hpf.get(src).copied().unwrap_or(false) {
+                                    all_hpf = false;
+                                }
+                            }
+                        }
+                        next.push(!has_active || all_hpf);
+                    }
+                    hpf = next;
+                }
+                DspStageConfig::ToneBank(tb) => {
+                    for sl in &tb.slots {
+                        if matches!(
+                            sl.filter_type,
+                            ToneFilterType::HighPass | ToneFilterType::ResonantHighPass
+                        ) && sl.freq_hz.is_finite()
+                            && sl.freq_hz >= min_hz
+                        {
+                            for (ch, flag) in hpf.iter_mut().enumerate() {
+                                if ch < 32 && (sl.channel_mask & (1u32 << ch)) != 0 {
+                                    *flag = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        hpf
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.schema_version != CONFIG_SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedSchema(self.schema_version));
@@ -1232,11 +1306,15 @@ impl DeviceConfig {
                 detail: "must be > 0".to_string(),
             });
         }
-        if self.input_channels == 0 || self.output_channels == 0 || self.output_channels > 32 {
+        if self.input_channels == 0
+            || self.input_channels > 32
+            || self.output_channels == 0
+            || self.output_channels > 32
+        {
             return Err(ConfigError::InvalidParam {
                 field: "channels".to_string(),
                 detail: format!(
-                    "input_channels must be > 0 and output_channels in 1..=32 (got {}/{})",
+                    "input_channels and output_channels must be in 1..=32 (got {}/{})",
                     self.input_channels, self.output_channels
                 ),
             });
@@ -1287,7 +1365,13 @@ impl DeviceConfig {
         for (idx, rc) in self.dsp.resonance_comp.iter().enumerate() {
             validate_biquad_poles(&format!("dsp.resonance_comp[{idx}].a"), rc.a)?;
         }
-        if !self.dsp.stages.is_empty() {
+        if self.dsp.stages.is_empty() {
+            return Err(ConfigError::InvalidParam {
+                field: "dsp.stages".to_string(),
+                detail: "must not be empty (refusing full-band passthrough)".to_string(),
+            });
+        }
+        {
             let mut cur_ch = self.input_channels;
             for (idx, st) in self.dsp.stages.iter().enumerate() {
                 match st {
@@ -1386,8 +1470,24 @@ impl DeviceConfig {
                 ),
             });
         }
-        for d in &self.safety.drivers {
+        let hpf200 = self.dsp_hpf_channel_mask(200.0);
+        let mut seen_names = std::collections::HashSet::with_capacity(self.safety.drivers.len());
+        for (idx, d) in self.safety.drivers.iter().enumerate() {
+            if !seen_names.insert(d.name.as_str()) {
+                return Err(ConfigError::InvalidParam {
+                    field: "safety.drivers".to_string(),
+                    detail: format!("duplicate driver name '{}'", d.name),
+                });
+            }
             d.validate()?;
+            if is_tweeter_name(&d.name) && !hpf200.get(idx).copied().unwrap_or(false) {
+                return Err(ConfigError::InvalidParam {
+                    field: format!("{}.dsp.hpf", d.name),
+                    detail: format!(
+                        "tweeter channel {idx} lacks an active >=200 Hz high-pass filter in dsp.stages"
+                    ),
+                });
+            }
             if !d.thermal.headroom_c.is_finite()
                 || d.thermal.headroom_c < 0.0
                 || !d.thermal.slow_release_s.is_finite()

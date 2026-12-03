@@ -127,6 +127,7 @@ mod imp {
     }
 
     pub fn run(audio_socket: &Path, initial_mvsc: f64) -> Result<(), String> {
+        crate::runtime::linux_rt::pin_to_efficiency_cores();
         // Wait briefly for system daemon socket to learn exact period_frames/rate,
         // or start with 48000 / 256 and reconnect seamlessly once beatdropd comes up.
         let mut rate = 48_000u32;

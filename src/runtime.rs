@@ -26,7 +26,10 @@ use tracing::{error, info, warn};
 
 use crate::config::DeviceConfig;
 use crate::dsp::SpeakerPipeline;
-use crate::lease::{DEFAULT_MAX_RING_MS, DEFAULT_WATCHDOG_MS, LeaseError, LeaseParams, SpeakerLease};
+use crate::lease::{
+    DEFAULT_MAX_RING_MS, DEFAULT_WATCHDOG_MS, DriverGainTarget, LeaseError, LeaseParams,
+    SpeakerLease,
+};
 use crate::thermal::ThermalSnapshot;
 
 /// Default persistent thermal state path (matches systemd `StateDirectory=beatdropd`).
@@ -39,6 +42,8 @@ pub const DEFAULT_PERIOD_FRAMES: usize = 256;
 pub const DEFAULT_RING_PERIODS: usize = 3;
 /// Default silence duration before auto-muting hardware amplifiers (ms).
 pub const DEFAULT_IDLE_MUTE_MS: u64 = 500;
+/// Minimum cooldown after hardware-mute before re-arming amplifiers (rate-limits mute/unmute spam).
+const MUTE_REARM_COOLDOWN: Duration = Duration::from_millis(100);
 /// Silence peak threshold (-100 dBFS) for idle auto-mute.
 const IDLE_SILENCE_PEAK: f32 = 1e-5;
 /// Kernel fault bitmask matching `APPLE_SPKR_FAULT_FATAL_MASK` in `speaker_safety.h`:
@@ -95,6 +100,12 @@ pub enum RuntimeError {
     },
     #[error("required ALSA device not found: {0}")]
     DeviceNotFound(String),
+    #[error("failed to persist thermal safety state at {path}: {source}")]
+    ThermalPersist {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("PCM stream xrun/underrun")]
     Xrun,
     #[error("PCM stream suspended")]
@@ -116,6 +127,8 @@ pub trait SpeakerOutputSink: Send {
 
 /// Optional V/I sense capture source for closed-loop thermal tracking.
 pub trait ViSenseSource: Send {
+    /// Prepare & start capture before playback arms (no-op for mock sources).
+    fn ensure_started(&mut self) {}
     /// Capture one period of per-driver `(V, I)` arrays (`v_bufs[ch]`, `i_bufs[ch]`).
     /// Returns `Ok(true)` if valid synchronized data was captured, `Ok(false)` to fall back
     /// conservatively to open-loop thermal tracking for this period.
@@ -261,11 +274,14 @@ where
 
     // Background non-RT thermal persistence writer (zero fsync blocking on RT audio thread).
     let state_path_bg = opts.state_path.clone();
+    let persist_failed = Arc::new(AtomicBool::new(false));
+    let persist_failed_bg = Arc::clone(&persist_failed);
     let (snap_tx, snap_rx) = mpsc::sync_channel::<ThermalSnapshot>(1);
     let persist_handle = thread::spawn(move || {
         while let Ok(snap) = snap_rx.recv() {
             if let Err(e) = save_snapshot_atomic(&state_path_bg, &snap) {
-                warn!(error = %e, path = %state_path_bg.display(), "failed to persist thermal snapshot");
+                error!(error = %e, path = %state_path_bg.display(), "failed to persist thermal snapshot; flagging fail-closed");
+                persist_failed_bg.store(true, Ordering::Release);
             }
         }
     });
@@ -279,23 +295,32 @@ where
     let mut armed = false;
     let mut mixer_initialized = false;
     let wants_sense = sense.is_some();
-    let max_expected_vfs = cfg
-        .safety
-        .drivers
-        .iter()
-        .map(|d| d.amp.volts_full_scale)
-        .fold(0.0_f64, f64::max);
+    let gain_targets = DriverGainTarget::from_config(cfg);
     let mut silent_periods: u64 = 0;
     let period_dur = Duration::from_secs_f64((period as f64) / (sample_rate as f64));
     let mut last_muted_tick = Instant::now();
+    let mut last_mute_at: Option<Instant> = None;
     let mut next_idle_deadline = Instant::now();
     let mut last_persist = Instant::now();
+    let mut last_hw_check = Instant::now();
     let mut loop_result: Result<(), RuntimeError> = Ok(());
 
     // Fail-closed: ensure hardware starts muted before entering loop.
     let _ = lease.mute();
 
     while !shutdown.load(Ordering::Relaxed) {
+        if persist_failed.load(Ordering::Acquire) {
+            error!("background thermal persistence failed; muting and failing closed");
+            loop_result = Err(RuntimeError::ThermalPersist {
+                path: opts.state_path.clone(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "periodic thermal snapshot write failed",
+                ),
+            });
+            break;
+        }
+
         let got_audio = match input.read_stereo(&mut in_l, &mut in_r) {
             Ok(true) => true,
             Ok(false) => break,
@@ -328,15 +353,20 @@ where
 
         let mvsc = f64::from_bits(mvsc_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let explicitly_muted = client_muted.load(Ordering::Relaxed);
+        let in_rearm_cooldown = !armed
+            && last_mute_at
+                .map(|t| t.elapsed() < MUTE_REARM_COOLDOWN)
+                .unwrap_or(false);
 
-        // Idle or desktop-mute auto-cutoff: drop PCM & hardware-mute amps immediately on
-        // desktop mute or after prolonged silence. Thermal/rail cooldown advances strictly
-        // by CLOCK_MONOTONIC elapsed time (never faster than real time even under IPC floods).
-        if explicitly_muted || silent_periods >= idle_periods_limit {
+        // Idle, desktop-mute, or re-arm cooldown auto-cutoff: drop PCM & hardware-mute amps
+        // immediately on desktop mute or after prolonged silence. Thermal/rail cooldown advances
+        // strictly by CLOCK_MONOTONIC elapsed time (never faster than real time even under IPC floods).
+        if explicitly_muted || silent_periods >= idle_periods_limit || in_rearm_cooldown {
             if armed {
                 let _ = output.drop_stream();
                 let _ = lease.mute();
                 armed = false;
+                last_mute_at = Some(Instant::now());
                 last_muted_tick = Instant::now();
                 next_idle_deadline = last_muted_tick + period_dur;
                 info!(explicitly_muted, "hardware-muted speakers");
@@ -362,6 +392,25 @@ where
                     loop_result = Err(e);
                     break;
                 }
+                // H5 fail-closed: synchronously commit a dirty (clean_shutdown=false) snapshot
+                // BEFORE unmuting hardware so a crash can never restore a stale clean snapshot.
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let dirty_snap = pipeline.safety().snapshot_with_clean(now_s, false);
+                if let Err(source) = save_snapshot_atomic(&opts.state_path, &dirty_snap) {
+                    error!(
+                        error = %source,
+                        path = %opts.state_path.display(),
+                        "refusing to unmute speakers because dirty thermal snapshot write failed"
+                    );
+                    loop_result = Err(RuntimeError::ThermalPersist {
+                        path: opts.state_path.clone(),
+                        source,
+                    });
+                    break;
+                }
                 if let Err(e) = lease.unmute(lease_params) {
                     if let Err(fe) = check_fatal_faults(lease) {
                         loop_result = Err(fe);
@@ -376,7 +425,7 @@ where
                     }
                     mixer_initialized = true;
                 }
-                if let Err(e) = lease.verify_amp_gain(max_expected_vfs) {
+                if let Err(e) = lease.verify_amp_gain(&gain_targets) {
                     let _ = lease.mute();
                     loop_result = Err(RuntimeError::Lease(e));
                     break;
@@ -386,16 +435,30 @@ where
                     loop_result = Err(e);
                     break;
                 }
+                if let Some(src) = sense.as_deref_mut() {
+                    src.ensure_started();
+                }
                 armed = true;
-                // Immediately mark persisted thermal state dirty (clean_shutdown=false) so an
-                // early crash after restart can never reuse a prior clean-shutdown snapshot.
-                let now_s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let _ = snap_tx.try_send(pipeline.safety().snapshot_with_clean(now_s, false));
                 last_persist = Instant::now();
+                last_hw_check = Instant::now();
                 info!("audio active; armed 50 ms hard-IRQ watchdog and unmuted speakers");
+            }
+
+            // Periodic in-stream hardware safety audit (fatal fault status + amp gain readback).
+            if last_hw_check.elapsed() >= Duration::from_millis(500) {
+                last_hw_check = Instant::now();
+                if let Err(e) = check_fatal_faults(lease) {
+                    let _ = output.drop_stream();
+                    let _ = lease.mute();
+                    loop_result = Err(e);
+                    break;
+                }
+                if let Err(e) = lease.verify_amp_gain(&gain_targets) {
+                    let _ = output.drop_stream();
+                    let _ = lease.mute();
+                    loop_result = Err(RuntimeError::Lease(e));
+                    break;
+                }
             }
 
             let has_vi = match sense.as_deref_mut() {
@@ -424,6 +487,7 @@ where
                     let _ = output.drop_stream();
                     let _ = lease.mute();
                     armed = false;
+                    last_mute_at = Some(Instant::now());
                     if let Err(fe) = check_fatal_faults(lease) {
                         loop_result = Err(fe);
                         break;
@@ -442,6 +506,7 @@ where
                 let _ = output.drop_stream();
                 let _ = lease.mute();
                 armed = false;
+                last_mute_at = Some(Instant::now());
                 if let Err(fe) = check_fatal_faults(lease) {
                     loop_result = Err(fe);
                     break;
@@ -470,19 +535,28 @@ where
     let _ = lease.mute();
     drop(snap_tx);
     let _ = persist_handle.join();
-    if let Err(e) = pipeline.safety().save_state_file(&opts.state_path) {
-        warn!(error = %e, path = %opts.state_path.display(), "failed final thermal state save");
+    if loop_result.is_ok() {
+        if let Err(e) = pipeline.safety().save_state_file(&opts.state_path) {
+            warn!(error = %e, path = %opts.state_path.display(), "failed final clean thermal state save");
+        }
+    } else {
+        // Error exit: never mark clean_shutdown=true so the next start enforces warm-start floor.
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dirty = pipeline.safety().snapshot_with_clean(now_s, false);
+        let _ = save_snapshot_atomic(&opts.state_path, &dirty);
     }
 
     loop_result
 }
 
 fn check_fatal_faults<L: SpeakerLease>(lease: &L) -> Result<(), RuntimeError> {
-    if let Ok(st) = lease.status() {
-        if (st.fault_flags & FATAL_FAULT_MASK) != 0 {
-            error!(fault_flags = format_args!("0x{:02x}", st.fault_flags), "fatal speaker fault latched");
-            return Err(RuntimeError::FatalHardwareFault(st.fault_flags));
-        }
+    let st = lease.status().map_err(RuntimeError::Lease)?;
+    if (st.fault_flags & FATAL_FAULT_MASK) != 0 {
+        error!(fault_flags = format_args!("0x{:02x}", st.fault_flags), "fatal speaker fault latched");
+        return Err(RuntimeError::FatalHardwareFault(st.fault_flags));
     }
     Ok(())
 }
@@ -664,6 +738,7 @@ pub mod linux_rt {
     const SNDRV_PCM_IOCTL_SW_PARAMS: libc::c_ulong =
         ioc(IOC_READWRITE, b'A', 0x13, size_of::<SndPcmSwParams>());
     const SNDRV_PCM_IOCTL_PREPARE: libc::c_ulong = ioc(IOC_NONE, b'A', 0x40, 0);
+    const SNDRV_PCM_IOCTL_START: libc::c_ulong = ioc(IOC_NONE, b'A', 0x42, 0);
     const SNDRV_PCM_IOCTL_DROP: libc::c_ulong = ioc(IOC_NONE, b'A', 0x43, 0);
     const SNDRV_PCM_IOCTL_WRITEI_FRAMES: libc::c_ulong =
         ioc(IOC_WRITE, b'A', 0x50, size_of::<SndXferi>());
@@ -838,9 +913,16 @@ pub mod linux_rt {
                     sw.tstamp_mode = 1;
                     sw.period_step = 1;
                     sw.avail_min = act_period as libc::c_ulong;
-                    // Prefill the ring before TRIGGER_START so sleeping AOP PWRD RPCs
+                    let is_capture = nonblock || path.to_string_lossy().ends_with('c');
+                    // Playback prefills the ring before TRIGGER_START so sleeping AOP PWRD RPCs
                     // (~5-8 ms on T8140/T8142) cannot starve DMA on the first descriptor.
-                    sw.start_threshold = act_buf as libc::c_ulong;
+                    // Capture MUST use start_threshold=1 so 1-period reads auto-start
+                    // instead of remaining stuck in SNDRV_PCM_STATE_PREPARED (H4).
+                    sw.start_threshold = if is_capture {
+                        1
+                    } else {
+                        act_buf as libc::c_ulong
+                    };
                     // Strict kernel invariant: stop_threshold <= buffer_size.
                     sw.stop_threshold = act_buf as libc::c_ulong;
                     sw.boundary = (act_buf as libc::c_ulong) << 16;
@@ -884,6 +966,21 @@ pub mod linux_rt {
                     op: "PREPARE",
                     source: std::io::Error::last_os_error(),
                 });
+            }
+            Ok(())
+        }
+
+        fn start(&self) -> Result<(), RuntimeError> {
+            let ret = unsafe { libc::ioctl(self.file.as_raw_fd(), SNDRV_PCM_IOCTL_START as _) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                // EBADFD is expected if stream is already RUNNING.
+                if err.raw_os_error() != Some(libc::EBADFD) {
+                    return Err(RuntimeError::Pcm {
+                        op: "START",
+                        source: err,
+                    });
+                }
             }
             Ok(())
         }
@@ -1073,6 +1170,10 @@ pub mod linux_rt {
     }
 
     impl ViSenseSource for AlsaSenseInput {
+        fn ensure_started(&mut self) {
+            let _ = self.pcm.start();
+        }
+
         fn read_vi(
             &mut self,
             v_bufs: &mut [Vec<f32>],
@@ -1108,8 +1209,9 @@ pub mod linux_rt {
                             }
                             Ok(true)
                         }
-                        Err(RuntimeError::Xrun) => {
+                        Err(RuntimeError::Xrun | RuntimeError::Suspended) => {
                             let _ = self.pcm.prepare();
+                            let _ = self.pcm.start();
                             Ok(false)
                         }
                         _ => Ok(false),
@@ -1141,8 +1243,9 @@ pub mod linux_rt {
                             }
                             Ok(true)
                         }
-                        Err(RuntimeError::Xrun) => {
+                        Err(RuntimeError::Xrun | RuntimeError::Suspended) => {
                             let _ = self.pcm.prepare();
+                            let _ = self.pcm.start();
                             Ok(false)
                         }
                         _ => Ok(false),
@@ -1254,12 +1357,121 @@ pub mod linux_rt {
         SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
     }
 
+    /// Pin the current process/thread to efficiency (lowest-capacity) cores on
+    /// heterogeneous SoCs (e.g. CPUs 1-4 on M4 Max, 0-3 on M1-M3/M4 Air/Neo).
+    /// Respects any pre-existing CPU affinity mask and is a no-op on homogeneous CPUs.
+    pub fn pin_to_efficiency_cores() {
+        let mut orig: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut orig) } != 0 {
+            return;
+        }
+
+        let mut caps: Vec<(usize, u32)> = Vec::new();
+        for cpu in 0..128usize {
+            if !unsafe { libc::CPU_ISSET(cpu, &orig) } {
+                continue;
+            }
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(cap) = text.trim().parse::<u32>() {
+                    if cap > 0 {
+                        caps.push((cpu, cap));
+                    }
+                }
+            }
+        }
+        if caps.len() < 2 {
+            return;
+        }
+        let min_cap = caps.iter().map(|&(_, c)| c).min().unwrap_or(0);
+        let max_cap = caps.iter().map(|&(_, c)| c).max().unwrap_or(0);
+        if min_cap >= max_cap {
+            return;
+        }
+
+        let mut ecores: Vec<usize> = Vec::new();
+        let mut target: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for (cpu, cap) in caps {
+            if cap == min_cap {
+                unsafe { libc::CPU_SET(cpu, &mut target) };
+                ecores.push(cpu);
+            }
+        }
+        if ecores.is_empty() {
+            return;
+        }
+        if unsafe { libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &target) } == 0 {
+            info!(
+                cpus = ?ecores,
+                capacity = min_cap,
+                "pinned beatdropd to efficiency cores"
+            );
+        } else {
+            warn!("failed to pin beatdropd to efficiency cores");
+        }
+    }
+
+    /// Lower per-task RT `uclamp_min` so `SCHED_FIFO` audio wakes do not force
+    /// `schedutil` to boost the CPU cluster to maximum frequency.
+    pub fn set_rt_uclamp_min(util_min: u32) {
+        #[repr(C)]
+        struct SchedAttr {
+            size: u32,
+            sched_policy: u32,
+            sched_flags: u64,
+            sched_nice: i32,
+            sched_priority: u32,
+            sched_runtime: u64,
+            sched_deadline: u64,
+            sched_period: u64,
+            sched_util_min: u32,
+            sched_util_max: u32,
+        }
+        const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+        const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+        const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+
+        let attr = SchedAttr {
+            size: size_of::<SchedAttr>() as u32,
+            sched_policy: 0,
+            sched_flags: SCHED_FLAG_KEEP_POLICY
+                | SCHED_FLAG_KEEP_PARAMS
+                | SCHED_FLAG_UTIL_CLAMP_MIN,
+            sched_nice: 0,
+            sched_priority: 0,
+            sched_runtime: 0,
+            sched_deadline: 0,
+            sched_period: 0,
+            sched_util_min: util_min.min(1024),
+            sched_util_max: 1024,
+        };
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_sched_setattr,
+                0 as libc::pid_t,
+                &attr as *const SchedAttr,
+                0u32,
+            )
+        };
+        if rc == 0 {
+            info!(util_min = attr.sched_util_min, "set RT uclamp_min");
+        } else {
+            warn!(
+                errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                "sched_setattr(uclamp_min) unavailable; continuing with kernel default"
+            );
+        }
+    }
+
     /// Entry point for live Linux speaker protection & real-time audio processing.
     pub fn run_linux_daemon(
         cfg: &DeviceConfig,
         pipeline: &mut SpeakerPipeline,
         opts: &RuntimeOptions,
     ) -> Result<(), RuntimeError> {
+        // 0. Pin daemon (and all threads it spawns) to efficiency cores before RT setup.
+        pin_to_efficiency_cores();
+
         // 1. Lock pages in RAM & request SCHED_FIFO priority (best-effort warn if unprivileged).
         unsafe {
             if libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) != 0 {
@@ -1272,6 +1484,7 @@ pub mod linux_rt {
             libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
             libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
         }
+        set_rt_uclamp_min(0);
 
         // 2. Restore persisted thermal state (or conservatively assume warm start).
         match pipeline.safety_mut().load_state_file(&opts.state_path) {
@@ -1315,12 +1528,16 @@ pub mod linux_rt {
             thread::sleep(std::time::Duration::from_millis(250));
         };
 
-        // 3b. Verify hardware TDM slot order against config before ever opening PCM or unmuting (#4).
-        if let Some(hw_slots) = lease.speaker_channel_map()? {
-            crate::lease::verify_speaker_channel_map(cfg, &hw_slots)
-                .map_err(|msg| RuntimeError::Lease(LeaseError::HardwareMismatch(msg)))?;
-            info!(channels = ?hw_slots, "verified kernel Speaker Channel Map against config");
-        }
+        // 3b. Verify hardware TDM slot order against config before ever opening PCM or unmuting (#4 / H3).
+        //     Fail closed if the kernel control is missing, unreadable, or mismatched.
+        let hw_slots = lease.speaker_channel_map()?.ok_or_else(|| {
+            RuntimeError::Lease(LeaseError::HardwareMismatch(
+                "kernel did not expose Speaker Channel Map".to_string(),
+            ))
+        })?;
+        crate::lease::verify_speaker_channel_map(cfg, &hw_slots)
+            .map_err(|msg| RuntimeError::Lease(LeaseError::HardwareMismatch(msg)))?;
+        info!(channels = ?hw_slots, "verified kernel Speaker Channel Map against config");
 
         // 3c. Configure speaker mixer routing (e.g. Speaker Playback Mux -> Secondary on MCA/M4 Air)
         //     and enter strict SAFETY_LEASE mode BEFORE opening playback PCM (#13), then
@@ -1419,7 +1636,8 @@ pub mod linux_rt {
                 match opened {
                     Ok(pcm) => {
                         let _ = pcm.prepare();
-                        info!(pcm = %sp.display(), ch = pcm.channels, "opened closed-loop V/I sense PCM");
+                        let _ = pcm.start();
+                        info!(pcm = %sp.display(), ch = pcm.channels, "opened and started closed-loop V/I sense PCM");
                         let channels: Vec<SenseChannelMap> = cfg
                             .safety
                             .drivers

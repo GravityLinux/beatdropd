@@ -120,6 +120,94 @@ pub enum LeaseError {
     HardwareMismatch(String),
 }
 
+/// Per-driver full-scale voltage expectation used by `verify_amp_gain` (H1).
+#[derive(Debug, Clone)]
+pub struct DriverGainTarget {
+    pub name: String,
+    pub is_tweeter: bool,
+    pub is_left: bool,
+    pub is_right: bool,
+    pub volts_full_scale: f64,
+}
+
+impl DriverGainTarget {
+    pub fn from_config(cfg: &crate::config::DeviceConfig) -> Vec<Self> {
+        let dsp_tw = cfg.dsp_hpf_channel_mask(500.0);
+        cfg.safety
+            .drivers
+            .iter()
+            .enumerate()
+            .map(|(idx, d)| {
+                let lc = d.name.to_ascii_lowercase();
+                let is_tweeter = crate::config::is_tweeter_name(&d.name)
+                    || dsp_tw.get(idx).copied().unwrap_or(false);
+                let is_left = lc == "l"
+                    || lc == "lw"
+                    || lc == "lt"
+                    || lc.contains("_l")
+                    || lc.contains("left");
+                let is_right = lc == "r"
+                    || lc == "rw"
+                    || lc == "rt"
+                    || lc.contains("_r")
+                    || lc.contains("right");
+                Self {
+                    name: d.name.clone(),
+                    is_tweeter,
+                    is_left,
+                    is_right,
+                    volts_full_scale: d.amp.volts_full_scale,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Resolve the conservative (minimum matching) configured `volts_full_scale` for a
+/// hardware ALSA `* Amp Gain Volume` control name.
+pub(crate) fn expected_vfs_for_amp_control(
+    ctl_name: &str,
+    targets: &[DriverGainTarget],
+) -> Option<f64> {
+    if targets.is_empty() {
+        return None;
+    }
+    let lc = ctl_name.to_ascii_lowercase();
+    let want_tw = lc.contains("tweeter");
+    let want_wf = lc.contains("woofer");
+    let want_l = lc.contains("left");
+    let want_r = lc.contains("right");
+
+    let mut min_vfs = f64::INFINITY;
+    for t in targets {
+        if want_tw && !t.is_tweeter {
+            continue;
+        }
+        if want_wf && t.is_tweeter {
+            continue;
+        }
+        if want_l && t.is_right && !t.is_left {
+            continue;
+        }
+        if want_r && t.is_left && !t.is_right {
+            continue;
+        }
+        if t.volts_full_scale.is_finite() && t.volts_full_scale > 0.0 {
+            min_vfs = min_vfs.min(t.volts_full_scale);
+        }
+    }
+    if min_vfs.is_finite() {
+        return Some(min_vfs);
+    }
+    // Conservative fallback: minimum volts_full_scale across all drivers.
+    let global_min = targets
+        .iter()
+        .map(|t| t.volts_full_scale)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .fold(f64::INFINITY, f64::min);
+    global_min.is_finite().then_some(global_min)
+}
+
 /// Abstract instant-mute lease interface (standard Linux ALSA control or in-process mock).
 pub trait SpeakerLease: Send {
     fn unmute(&mut self, params: LeaseParams) -> Result<(), LeaseError>;
@@ -135,15 +223,15 @@ pub trait SpeakerLease: Send {
     fn speaker_channel_map(&self) -> Result<Option<Vec<String>>, LeaseError> {
         Ok(None)
     }
-    /// Read back speaker amplifier gain controls and verify they do not exceed
-    /// `max_expected_vfs` or the kernel-enforced gain cap.
-    fn verify_amp_gain(&self, _max_expected_vfs: f64) -> Result<(), LeaseError> {
+    /// Read back speaker amplifier gain controls and verify each driver's hardware Vfs
+    /// does not exceed its configured `volts_full_scale` or the kernel-enforced gain cap.
+    fn verify_amp_gain(&self, _targets: &[DriverGainTarget]) -> Result<(), LeaseError> {
         Ok(())
     }
 }
 
 /// Verify that the kernel's TDM-slot-ordered `"Speaker Channel Map"` matches the
-/// `DeviceConfig` driver count and tweeter/woofer role on every channel (#4).
+/// `DeviceConfig` driver count and tweeter/woofer role on every channel (#4 / H3).
 pub(crate) fn verify_speaker_channel_map(
     cfg: &crate::config::DeviceConfig,
     hw_slots: &[String],
@@ -157,14 +245,36 @@ pub(crate) fn verify_speaker_channel_map(
             cfg.acoustic_id
         ));
     }
+    let dsp_tweeters = cfg.dsp_hpf_channel_mask(500.0);
+    // On 6ch layouts where config driver names alternate L/R explicitly (e.g. w_l_1, w_r_1, ...),
+    // also enforce woofer L/R side matching; on spp3 plists that group w_l_1/w_l_2/w_r_1/w_r_2
+    // before FreakJoin interleaving, verify all 4 woofers are woofers and verify tweeter sides.
+    let check_6ch_woofer_sides = cfg.output_channels == 6 && {
+        let sides: Vec<Option<bool>> = cfg
+            .safety
+            .drivers
+            .iter()
+            .filter(|d| !crate::config::is_tweeter_name(&d.name))
+            .map(|d| {
+                let lc = d.name.to_ascii_lowercase();
+                if lc.contains("_l") || lc.contains("left") {
+                    Some(true)
+                } else if lc.contains("_r") || lc.contains("right") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        sides.len() == 4 && sides[0] != sides[1]
+    };
+
     for (idx, (hw, drv)) in hw_slots.iter().zip(cfg.safety.drivers.iter()).enumerate() {
         let hw_lc = hw.to_ascii_lowercase();
         let drv_lc = drv.name.to_ascii_lowercase();
         let hw_is_tweeter = hw_lc.contains("tweeter");
-        let drv_is_tweeter = drv_lc.starts_with("t_")
-            || drv_lc == "lt"
-            || drv_lc == "rt"
-            || drv_lc.contains("tweeter");
+        let drv_is_tweeter = crate::config::is_tweeter_name(&drv.name)
+            || dsp_tweeters.get(idx).copied().unwrap_or(false);
         if hw_is_tweeter != drv_is_tweeter {
             return Err(format!(
                 "channel {idx} role mismatch: hardware slot is '{hw}' (tweeter={hw_is_tweeter}) \
@@ -172,9 +282,7 @@ pub(crate) fn verify_speaker_channel_map(
                 drv.name
             ));
         }
-        // Verify L/R side on tweeters and on non-6ch layouts (on 6ch AID35, Apple's spp3 plist
-        // names all 4 identical woofers W_L_1/W_L_2/W_R_1/W_R_2 while FreakJoin routes L/R/L/R).
-        if hw_is_tweeter || cfg.output_channels <= 4 {
+        if hw_is_tweeter || cfg.output_channels <= 4 || check_6ch_woofer_sides {
             let hw_left = hw_lc.contains("left");
             let hw_right = hw_lc.contains("right");
             let drv_left = drv_lc == "l"
@@ -209,8 +317,9 @@ pub mod linux {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DEFAULT_WATCHDOG_MS, LeaseError, LeaseParams, LeaseStatus, SPEAKER_CHMAP_KCTL,
-        SPEAKER_FAULT_KCTL, SPEAKER_MAGIC_STRICT, SPEAKER_UNLOCK_KCTL, SpeakerLease,
+        DEFAULT_WATCHDOG_MS, DriverGainTarget, LeaseError, LeaseParams, LeaseStatus,
+        SPEAKER_CHMAP_KCTL, SPEAKER_FAULT_KCTL, SPEAKER_MAGIC_STRICT, SPEAKER_UNLOCK_KCTL,
+        SpeakerLease, expected_vfs_for_amp_control,
     };
 
     // Standard Linux `<uapi/sound/asound.h>` constants and ABI structs (zero custom UAPI).
@@ -580,10 +689,17 @@ pub mod linux {
                 )
             } < 0
             {
-                return Ok(None);
+                return Err(LeaseError::HardwareMismatch(format!(
+                    "kernel control '{}' missing or unreadable: {}",
+                    SPEAKER_CHMAP_KCTL,
+                    std::io::Error::last_os_error()
+                )));
             }
             if info.elem_type != SNDRV_CTL_ELEM_TYPE_BYTES || info.count == 0 {
-                return Ok(None);
+                return Err(LeaseError::HardwareMismatch(format!(
+                    "kernel control '{}' has unexpected type {} or empty count {}",
+                    SPEAKER_CHMAP_KCTL, info.elem_type, info.count
+                )));
             }
             let mut ev = SndCtlElemValue::new(id);
             let ret = unsafe {
@@ -601,19 +717,35 @@ pub mod linux {
             }
             let raw = unsafe { &ev.value.bytes[..(info.count as usize).min(512)] };
             let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            let s = std::str::from_utf8(&raw[..nul]).unwrap_or("").trim();
+            let s = std::str::from_utf8(&raw[..nul])
+                .map_err(|e| {
+                    LeaseError::HardwareMismatch(format!(
+                        "kernel control '{}' is not valid UTF-8: {e}",
+                        SPEAKER_CHMAP_KCTL
+                    ))
+                })?
+                .trim();
             if s.is_empty() {
-                return Ok(None);
+                return Err(LeaseError::HardwareMismatch(format!(
+                    "kernel control '{}' is empty",
+                    SPEAKER_CHMAP_KCTL
+                )));
             }
             let slots: Vec<String> = s
                 .split(',')
                 .map(|part| part.trim().to_string())
                 .filter(|part| !part.is_empty())
                 .collect();
+            if slots.is_empty() {
+                return Err(LeaseError::HardwareMismatch(format!(
+                    "kernel control '{}' parsed to zero channel slots",
+                    SPEAKER_CHMAP_KCTL
+                )));
+            }
             Ok(Some(slots))
         }
 
-        fn verify_amp_gain(&self, max_expected_vfs: f64) -> Result<(), LeaseError> {
+        fn verify_amp_gain(&self, targets: &[DriverGainTarget]) -> Result<(), LeaseError> {
             let mut list: SndCtlElemList = unsafe { std::mem::zeroed() };
             if unsafe {
                 libc::ioctl(
@@ -622,9 +754,16 @@ pub mod linux {
                     &mut list as *mut _,
                 )
             } < 0
-                || list.count == 0
             {
-                return Ok(());
+                return Err(LeaseError::Ioctl {
+                    op: "ELEM_LIST(AMP_GAIN_COUNT)",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            if list.count == 0 {
+                return Err(LeaseError::HardwareMismatch(
+                    "ALSA control card reported zero mixer elements".to_string(),
+                ));
             }
             let total = (list.count as usize).min(512);
             let mut ids: Vec<SndCtlElemId> = vec![unsafe { std::mem::zeroed() }; total];
@@ -639,19 +778,30 @@ pub mod linux {
                 )
             } < 0
             {
-                return Ok(());
+                return Err(LeaseError::Ioctl {
+                    op: "ELEM_LIST(AMP_GAIN)",
+                    source: std::io::Error::last_os_error(),
+                });
             }
 
+            let mut saw_speaker_vol_ctl = false;
+            let mut checked_amp_gain = 0usize;
             for &id in &ids[..(list.used as usize).min(total)] {
                 if id.iface != SNDRV_CTL_ELEM_IFACE_MIXER {
                     continue;
                 }
                 let len = id.name.iter().position(|&b| b == 0).unwrap_or(id.name.len());
                 let name = std::str::from_utf8(&id.name[..len]).unwrap_or("");
-                if !name.ends_with("Amp Gain Volume")
-                    || name.starts_with("Jack ")
+                if name.starts_with("Jack ")
                     || name.contains("Headphone")
+                    || name.contains("Headset")
                 {
+                    continue;
+                }
+                if name.ends_with("Speaker Volume") || name.ends_with("Speaker Playback Volume") {
+                    saw_speaker_vol_ctl = true;
+                }
+                if !name.ends_with("Amp Gain Volume") {
                     continue;
                 }
                 let mut info: SndCtlElemInfo = unsafe { std::mem::zeroed() };
@@ -663,9 +813,17 @@ pub mod linux {
                         &mut info as *mut _,
                     )
                 } < 0
-                    || info.elem_type != SNDRV_CTL_ELEM_TYPE_INTEGER
                 {
-                    continue;
+                    return Err(LeaseError::Ioctl {
+                        op: "ELEM_INFO(AMP_GAIN)",
+                        source: std::io::Error::last_os_error(),
+                    });
+                }
+                if info.elem_type != SNDRV_CTL_ELEM_TYPE_INTEGER {
+                    return Err(LeaseError::HardwareMismatch(format!(
+                        "{name} has unexpected ALSA control type {}",
+                        info.elem_type
+                    )));
                 }
                 let mut ev = SndCtlElemValue::new(id);
                 if unsafe {
@@ -690,14 +848,26 @@ pub mod linux {
                 }
                 // TAS2764/SN012776 analog gain register step: 11.0 + 0.5*val dBV_peak -> Vpeak.
                 let hw_vfs = 10.0_f64.powf((11.0 + 0.5 * (val as f64)) / 20.0);
-                if max_expected_vfs.is_finite()
-                    && max_expected_vfs > 0.0
-                    && hw_vfs > max_expected_vfs * 1.20
-                {
+                let expected_vfs = expected_vfs_for_amp_control(name, targets).ok_or_else(|| {
+                    LeaseError::HardwareMismatch(format!(
+                        "no valid configured volts_full_scale for {name}"
+                    ))
+                })?;
+                // Tight per-driver ceiling (<= 1.05x, strictly below one 0.5 dB step).
+                if hw_vfs > expected_vfs * 1.05 {
                     return Err(LeaseError::HardwareMismatch(format!(
-                        "{name} hardware Vfs ({hw_vfs:.2} V at step {val}) exceeds config volts_full_scale ({max_expected_vfs:.2} V)"
+                        "{name} hardware Vfs ({hw_vfs:.2} V at step {val}) exceeds per-driver config volts_full_scale ({expected_vfs:.2} V)"
                     )));
                 }
+                checked_amp_gain += 1;
+            }
+            // MCA boards that expose discrete amplifier Speaker Volume controls must also expose
+            // verifiable Amp Gain Volume controls (AOP boards have neither and manage gain in firmware).
+            if saw_speaker_vol_ctl && checked_amp_gain == 0 {
+                return Err(LeaseError::HardwareMismatch(
+                    "discrete amplifier controls present but zero Amp Gain Volume controls found"
+                        .to_string(),
+                ));
             }
             Ok(())
         }

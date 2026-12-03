@@ -660,15 +660,15 @@ mod tests {
                     sample_driver("rt", "spA3", 1, true, sense),
                 ],
             },
-            dsp: DspPipelineConfig {
-                volume_taper: Some(VolumeTaperConfig {
+            dsp: {
+                let taper = VolumeTaperConfig {
                     curve_db: vec![
                         -63.5, -46.9476, -37.8181, -29.7513, -25.7843, -22.4406, -20.0914,
                         -16.9915, -15.2184, -13.0622, -11.4469, -10.0656, -8.33814, -6.60816,
                         -4.71946, -3.23231, 0.0,
                     ],
-                }),
-                tone3: Some(ToneBankConfig {
+                };
+                let bank = ToneBankConfig {
                     phase_flip_mask: 0b0011, // invert LW and RW 180 deg
                     input_gain_db: 0.0,
                     output_gain_db: 0.0,
@@ -699,8 +699,24 @@ mod tests {
                             morph_points: Vec::new(),
                         },
                     ],
-                }),
-                ..Default::default()
+                };
+                DspPipelineConfig {
+                    stages: vec![
+                        DspStageConfig::VolumeTaper(taper.clone()),
+                        DspStageConfig::Route(RouteConfig {
+                            outputs: vec![
+                                vec![RouteTap { src: 0, gain: 1.0 }],
+                                vec![RouteTap { src: 1, gain: 1.0 }],
+                                vec![RouteTap { src: 0, gain: 1.0 }],
+                                vec![RouteTap { src: 1, gain: 1.0 }],
+                            ],
+                        }),
+                        DspStageConfig::ToneBank(bank.clone()),
+                    ],
+                    volume_taper: Some(taper),
+                    tone3: Some(bank),
+                    ..Default::default()
+                }
             },
         }
     }
@@ -2020,7 +2036,7 @@ mod tests {
         for _ in 0..10 {
             blocks.push((tone.clone(), tone.clone()));
         }
-        for _ in 0..30 {
+        for _ in 0..35 {
             blocks.push((silence.clone(), silence.clone()));
         }
         for _ in 0..5 {
@@ -2333,5 +2349,250 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_fail_closed_c2_h1_h2_h3_h5_h6_and_fault_guards() {
+        use crate::lease::{DriverGainTarget, LeaseStatus, expected_vfs_for_amp_control};
+        use crate::runtime::{AudioInputSource, RuntimeOptions, SpeakerOutputSink, run_rt_loop};
+        use crate::thermal::{MIN_WORST_CASE_AMBIENT_C, ThermalModel, ThermalSnapshot};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        // C2: empty dsp.stages must fail closed (no full-band passthrough).
+        let mut cfg_empty = sample_device_config(SenseMode::OpenLoop);
+        cfg_empty.dsp.stages.clear();
+        assert!(cfg_empty.validate().is_err(), "empty dsp.stages must fail validation");
+
+        // C2: tweeter channel lacking >=200 Hz HPF must fail closed.
+        let mut cfg_no_hpf = sample_device_config(SenseMode::OpenLoop);
+        for st in &mut cfg_no_hpf.dsp.stages {
+            if let DspStageConfig::ToneBank(tb) = st {
+                tb.slots.retain(|s| !matches!(s.filter_type, ToneFilterType::HighPass));
+            }
+        }
+        assert!(
+            cfg_no_hpf.validate().is_err(),
+            "tweeter without >=200 Hz HPF must fail validation"
+        );
+
+        // Low: duplicate driver names and >32 input channels must fail closed.
+        let mut cfg_dup = sample_device_config(SenseMode::OpenLoop);
+        cfg_dup.safety.drivers[1].name = cfg_dup.safety.drivers[0].name.clone();
+        assert!(cfg_dup.validate().is_err(), "duplicate driver names must fail");
+        let mut cfg_33 = sample_device_config(SenseMode::OpenLoop);
+        cfg_33.input_channels = 33;
+        assert!(cfg_33.validate().is_err(), "input_channels > 32 must fail");
+
+        // H1: per-driver expected_vfs_for_amp_control never uses woofer Vfs for tweeter.
+        let targets = vec![
+            DriverGainTarget {
+                name: "w_l".into(),
+                is_tweeter: false,
+                is_left: true,
+                is_right: false,
+                volts_full_scale: 14.0,
+            },
+            DriverGainTarget {
+                name: "t_l".into(),
+                is_tweeter: true,
+                is_left: true,
+                is_right: false,
+                volts_full_scale: 6.0,
+            },
+        ];
+        assert_eq!(
+            expected_vfs_for_amp_control("Left Tweeter Amp Gain Volume", &targets),
+            Some(6.0)
+        );
+        assert_eq!(
+            expected_vfs_for_amp_control("Left Woofer Amp Gain Volume", &targets),
+            Some(14.0)
+        );
+        assert_eq!(
+            expected_vfs_for_amp_control("Amp Gain Volume", &targets),
+            Some(6.0)
+        );
+
+        // H2: 50 C worst-case ambient floor enforced; higher configured ambient honored.
+        let mut drv46 = sample_driver("lw", "spA0", 0, false, SenseMode::OpenLoop);
+        drv46.thermal.ambient_c = 46.0;
+        let tm46 = ThermalModel::new(&drv46, 48_000);
+        assert!(
+            (tm46.coil_temp_c() - MIN_WORST_CASE_AMBIENT_C).abs() < 1e-6,
+            "46 C ambient must floor to 50 C, got {}",
+            tm46.coil_temp_c()
+        );
+        let mut drv55 = drv46.clone();
+        drv55.thermal.ambient_c = 55.0;
+        let tm55 = ThermalModel::new(&drv55, 48_000);
+        assert!(
+            (tm55.coil_temp_c() - 55.0).abs() < 1e-6,
+            "55 C ambient must be honored, got {}",
+            tm55.coil_temp_c()
+        );
+
+        // H5: warm-start floor starts right at soft_limit_c (not 90% below soft).
+        let mut tm_warm = ThermalModel::new(&drv46, 48_000);
+        tm_warm.assume_warm_start();
+        let (soft_c, _) = drv46.effective_limits_c();
+        assert!(
+            tm_warm.coil_temp_c() >= soft_c - 1e-6,
+            "warm start coil ({}) must be >= soft_limit_c ({soft_c})",
+            tm_warm.coil_temp_c()
+        );
+
+        // H3: verify_speaker_channel_map recognizes ATSP (g0_ch*/g1_ch*) tweeters via DSP HPF.
+        let mut cfg_atsp = sample_device_config(SenseMode::OpenLoop);
+        cfg_atsp.safety.drivers[0].name = "g0_ch0".into();
+        cfg_atsp.safety.drivers[1].name = "g0_ch1".into();
+        cfg_atsp.safety.drivers[2].name = "g1_ch2".into();
+        cfg_atsp.safety.drivers[3].name = "g1_ch3".into();
+        assert!(crate::lease::verify_speaker_channel_map(
+            &cfg_atsp,
+            &[
+                "Left Woofer".into(),
+                "Right Woofer".into(),
+                "Left Tweeter".into(),
+                "Right Tweeter".into(),
+            ],
+        )
+        .is_ok());
+        assert!(
+            crate::lease::verify_speaker_channel_map(
+                &cfg_atsp,
+                &[
+                    "Left Tweeter".into(),
+                    "Right Tweeter".into(),
+                    "Left Woofer".into(),
+                    "Right Woofer".into(),
+                ],
+            )
+            .is_err(),
+            "swapped ATSP woofer/tweeter slots must be rejected"
+        );
+
+        // H5 + fail-closed status(): unwritable state path must refuse to unmute,
+        // and status() errors must fail closed rather than silently succeeding.
+        struct OneToneInput {
+            done: bool,
+        }
+        impl AudioInputSource for OneToneInput {
+            fn read_stereo(
+                &mut self,
+                left: &mut [f32],
+                right: &mut [f32],
+            ) -> Result<bool, crate::runtime::RuntimeError> {
+                if self.done {
+                    return Ok(false);
+                }
+                self.done = true;
+                left.fill(0.5);
+                right.fill(0.5);
+                Ok(true)
+            }
+        }
+        struct NullSink;
+        impl SpeakerOutputSink for NullSink {
+            fn prepare(&mut self) -> Result<(), crate::runtime::RuntimeError> {
+                Ok(())
+            }
+            fn drop_stream(&mut self) -> Result<(), crate::runtime::RuntimeError> {
+                Ok(())
+            }
+            fn write_planar(&mut self, _: &[&[f32]]) -> Result<(), crate::runtime::RuntimeError> {
+                Ok(())
+            }
+        }
+        struct NoSense;
+        impl crate::runtime::ViSenseSource for NoSense {
+            fn read_vi(
+                &mut self,
+                _: &mut [Vec<f32>],
+                _: &mut [Vec<f32>],
+                _: usize,
+            ) -> Result<bool, crate::runtime::RuntimeError> {
+                Ok(false)
+            }
+        }
+        struct FailingStatusLease {
+            unmuted: bool,
+        }
+        impl SpeakerLease for FailingStatusLease {
+            fn unmute(&mut self, _: LeaseParams) -> Result<(), crate::lease::LeaseError> {
+                self.unmuted = true;
+                Ok(())
+            }
+            fn renew(&mut self) -> Result<(), crate::lease::LeaseError> {
+                Ok(())
+            }
+            fn mute(&mut self) -> Result<(), crate::lease::LeaseError> {
+                Ok(())
+            }
+            fn status(&self) -> Result<LeaseStatus, crate::lease::LeaseError> {
+                Err(crate::lease::LeaseError::Expired)
+            }
+        }
+
+        let cfg = sample_device_config(SenseMode::OpenLoop);
+        let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
+        let mut lease = MockLease::default();
+        // Path whose parent is a regular file cannot be created/written -> must refuse unmute!
+        let blocker = std::env::temp_dir().join("beatdropd_test_blocker_file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad_state = blocker.join("thermal_state.json");
+        let opts_bad = RuntimeOptions {
+            state_path: bad_state,
+            period_frames: 256,
+            control_socket: None,
+            ..Default::default()
+        };
+        let res_bad = run_rt_loop::<_, _, _, NoSense>(
+            &cfg,
+            &mut pipe,
+            &mut lease,
+            &mut OneToneInput { done: false },
+            &mut NullSink,
+            None,
+            &opts_bad,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0.8_f64.to_bits())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(res_bad.is_err(), "unwritable state_path must fail closed");
+        assert_eq!(lease.unmute_count, 0, "must NEVER unmute when dirty snapshot write fails");
+        let _ = std::fs::remove_file(&blocker);
+
+        // Fail-closed status() error + error exit must leave clean_shutdown=false on disk.
+        let err_state = std::env::temp_dir().join("beatdropd_test_err_exit_state.json");
+        let _ = std::fs::remove_file(&err_state);
+        let mut bad_lease = FailingStatusLease { unmuted: false };
+        let opts_err = RuntimeOptions {
+            state_path: err_state.clone(),
+            period_frames: 256,
+            control_socket: None,
+            ..Default::default()
+        };
+        let res_err = run_rt_loop::<_, _, _, NoSense>(
+            &cfg,
+            &mut pipe,
+            &mut bad_lease,
+            &mut OneToneInput { done: false },
+            &mut NullSink,
+            None,
+            &opts_err,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0.8_f64.to_bits())),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(res_err.is_err(), "status() error must fail closed");
+        assert!(!bad_lease.unmuted, "must not unmute when status() fails");
+        let snap: ThermalSnapshot =
+            serde_json::from_slice(&std::fs::read(&err_state).unwrap()).unwrap();
+        assert!(
+            !snap.clean_shutdown,
+            "error exit must persist clean_shutdown=false"
+        );
+        let _ = std::fs::remove_file(&err_state);
     }
 }
