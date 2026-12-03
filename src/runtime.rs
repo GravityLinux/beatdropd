@@ -520,7 +520,7 @@ where
             }
         }
 
-        if last_persist.elapsed() >= Duration::from_millis(500) {
+        if armed && last_persist.elapsed() >= Duration::from_millis(500) {
             last_persist = Instant::now();
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1342,7 +1342,14 @@ pub mod linux_rt {
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(std::time::Duration::from_millis(25));
+                        let mut pfd = libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        unsafe {
+                            let _ = libc::poll(&mut pfd, 1, 500);
+                        }
                     }
                     Err(_) => break,
                 }
@@ -1680,7 +1687,7 @@ pub mod linux_rt {
                     shutdown_sig.store(true, Ordering::Relaxed);
                     break;
                 }
-                thread::sleep(std::time::Duration::from_millis(20));
+                thread::sleep(std::time::Duration::from_millis(250));
             }
         });
 

@@ -201,6 +201,8 @@ pub struct UnixAudioServer {
     mvsc_bits: Arc<AtomicU64>,
     client_muted: Arc<AtomicBool>,
     poll_timeout_ms: i32,
+    idle_poll_timeout_ms: i32,
+    consecutive_timeouts: u32,
     raw_buf: Vec<u8>,
 }
 
@@ -237,6 +239,8 @@ impl UnixAudioServer {
             mvsc_bits,
             client_muted,
             poll_timeout_ms: 12,
+            idle_poll_timeout_ms: 500,
+            consecutive_timeouts: 0,
             raw_buf: vec![0u8; MAX_IPC_FRAMES * 2 * 4],
         })
     }
@@ -282,14 +286,23 @@ impl AudioInputSource for UnixAudioServer {
             left[..frames].fill(0.0);
             right[..frames].fill(0.0);
             self.client_muted.store(true, Ordering::Relaxed);
-            // Sleep ~1 period when no client is connected so idle CPU stays near 0%.
-            let _ = poll_readable(self.listener.as_raw_fd(), self.poll_timeout_ms);
+            self.consecutive_timeouts = 0;
+            // Block cleanly on listener readability (instant wake on connect, <= 2 Hz idle wake).
+            let _ = poll_readable(self.listener.as_raw_fd(), self.idle_poll_timeout_ms);
             return Ok(true);
         };
 
+        // Back off poll timeout once client is idle so E-cores stay in CPU PD; poll() still
+        // wakes immediately on the first incoming audio packet (<50 us).
+        let wait_ms = if self.consecutive_timeouts >= 40 {
+            250
+        } else {
+            self.poll_timeout_ms
+        };
         let mut hdr_buf = [0u8; FRAME_HEADER_BYTES];
-        match read_exact_with_timeout(stream, &mut hdr_buf, self.poll_timeout_ms) {
+        match read_exact_with_timeout(stream, &mut hdr_buf, wait_ms) {
             Ok(false) => {
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
                 left[..frames].fill(0.0);
                 right[..frames].fill(0.0);
                 return Ok(true);
@@ -297,12 +310,15 @@ impl AudioInputSource for UnixAudioServer {
             Err(e) => {
                 debug!(error = %e, "PipeWire audio client disconnected");
                 self.client = None;
+                self.consecutive_timeouts = 0;
                 self.client_muted.store(true, Ordering::Relaxed);
                 left[..frames].fill(0.0);
                 right[..frames].fill(0.0);
                 return Ok(true);
             }
-            Ok(true) => {}
+            Ok(true) => {
+                self.consecutive_timeouts = 0;
+            }
         }
 
         let hdr = match AudioPacketHeader::from_bytes(&hdr_buf) {
