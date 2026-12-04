@@ -129,6 +129,8 @@ pub trait SpeakerOutputSink: Send {
 pub trait ViSenseSource: Send {
     /// Prepare & start capture before playback arms (no-op for mock sources).
     fn ensure_started(&mut self) {}
+    /// Stop capture when playback drops so shared MCA clocks restart cleanly.
+    fn drop_stream(&mut self) {}
     /// Capture one period of per-driver `(V, I)` arrays (`v_bufs[ch]`, `i_bufs[ch]`).
     /// Returns `Ok(true)` if valid synchronized data was captured, `Ok(false)` to fall back
     /// conservatively to open-loop thermal tracking for this period.
@@ -363,6 +365,9 @@ where
         // strictly by CLOCK_MONOTONIC elapsed time (never faster than real time even under IPC floods).
         if explicitly_muted || silent_periods >= idle_periods_limit || in_rearm_cooldown {
             if armed {
+                if let Some(src) = sense.as_deref_mut() {
+                    src.drop_stream();
+                }
                 let _ = output.drop_stream();
                 let _ = lease.mute();
                 armed = false;
@@ -454,6 +459,9 @@ where
             if last_hw_check.elapsed() >= Duration::from_millis(500) {
                 last_hw_check = Instant::now();
                 if let Err(e) = check_fatal_faults(lease) {
+                    if let Some(src) = sense.as_deref_mut() {
+                        src.drop_stream();
+                    }
                     let _ = output.drop_stream();
                     let _ = lease.mute();
                     loop_result = Err(e);
@@ -465,6 +473,9 @@ where
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        if let Some(src) = sense.as_deref_mut() {
+                            src.drop_stream();
+                        }
                         let _ = output.drop_stream();
                         let _ = lease.mute();
                         loop_result = Err(RuntimeError::Lease(e));
@@ -496,6 +507,9 @@ where
                 Ok(()) => {}
                 Err(RuntimeError::Xrun | RuntimeError::Suspended) => {
                     warn!("speaker PCM XRUN/suspend; muting and verifying lease before recovery");
+                    if let Some(src) = sense.as_deref_mut() {
+                        src.drop_stream();
+                    }
                     let _ = output.drop_stream();
                     let _ = lease.mute();
                     armed = false;
@@ -507,6 +521,9 @@ where
                     continue;
                 }
                 Err(e) => {
+                    if let Some(src) = sense.as_deref_mut() {
+                        src.drop_stream();
+                    }
                     let _ = output.drop_stream();
                     let _ = lease.mute();
                     loop_result = Err(e);
@@ -515,6 +532,9 @@ where
             }
 
             if let Err(e) = lease.renew() {
+                if let Some(src) = sense.as_deref_mut() {
+                    src.drop_stream();
+                }
                 let _ = output.drop_stream();
                 let _ = lease.mute();
                 armed = false;
@@ -543,6 +563,9 @@ where
     }
 
     // Fail-closed teardown: always stop PCM and mute hardware before flushing thermal state.
+    if let Some(src) = sense.as_deref_mut() {
+        src.drop_stream();
+    }
     let _ = output.drop_stream();
     let _ = lease.mute();
     drop(snap_tx);
@@ -1183,7 +1206,12 @@ pub mod linux_rt {
 
     impl ViSenseSource for AlsaSenseInput {
         fn ensure_started(&mut self) {
+            let _ = self.pcm.prepare();
             let _ = self.pcm.start();
+        }
+
+        fn drop_stream(&mut self) {
+            let _ = self.pcm.drop_stream();
         }
 
         fn read_vi(
@@ -1280,6 +1308,7 @@ pub mod linux_rt {
         }
         let card_num = cinfo.card;
         let mut dev: libc::c_int = -1;
+        let mut best: Option<(usize, PathBuf)> = None;
         let mut fallback: Option<PathBuf> = None;
         let suffix = if stream == SNDRV_PCM_STREAM_PLAYBACK { 'p' } else { 'c' };
 
@@ -1311,14 +1340,15 @@ pub mod linux_rt {
                 continue;
             }
             let path = PathBuf::from(format!("/dev/snd/pcmC{card_num}D{dev}{suffix}"));
-            if prefer.iter().any(|good| name.contains(good)) {
-                return Some(path);
-            }
-            if fallback.is_none() {
+            if let Some(rank) = prefer.iter().position(|good| name.contains(good)) {
+                if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                    best = Some((rank, path));
+                }
+            } else if fallback.is_none() {
                 fallback = Some(path);
             }
         }
-        fallback
+        best.map(|(_, path)| path).or(fallback)
     }
 
     fn spawn_control_socket(
