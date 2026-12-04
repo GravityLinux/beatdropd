@@ -541,10 +541,10 @@ pub struct AmpSpec {
     pub volts_full_scale: f64,
     pub sense_mode: SenseMode,
     pub r_min_ohms: f64,
-    /// Optional 16-bit full-scale voltage of the amplifier V-sense ADC (default: 16.0 V for TAS2764/SN012776).
+    /// Optional 16-bit full-scale voltage of the amplifier V-sense ADC (default: 14.0 V for TAS2764/SN012776).
     #[serde(default)]
     pub vi_v_full_scale: Option<f64>,
-    /// Optional 16-bit full-scale current of the amplifier I-sense ADC (default: 3.3 A for TAS2764/SN012776).
+    /// Optional 16-bit full-scale current of the amplifier I-sense ADC (default: 3.75 A for TAS2764/SN012776).
     #[serde(default)]
     pub vi_i_full_scale: Option<f64>,
     /// Optional 16-bit TDM slot index for V-sense on `"Speaker Sense"` capture (default: `ch * 2`).
@@ -558,11 +558,11 @@ pub struct AmpSpec {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl AmpSpec {
     pub fn sense_v_scale(&self) -> f32 {
-        (self.vi_v_full_scale.unwrap_or(16.0) / 32_768.0) as f32
+        (self.vi_v_full_scale.unwrap_or(14.0) / 32_768.0) as f32
     }
 
     pub fn sense_i_scale(&self) -> f32 {
-        (self.vi_i_full_scale.unwrap_or(3.3) / 32_768.0) as f32
+        (self.vi_i_full_scale.unwrap_or(3.75) / 32_768.0) as f32
     }
 
     pub fn sense_slots(&self, ch_idx: usize) -> (usize, usize) {
