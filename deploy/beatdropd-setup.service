@@ -1,0 +1,14 @@
+[Unit]
+Description=Extract Gravity speaker tuning configuration for beatdropd
+Documentation=https://github.com/GravityLinux
+After=local-fs.target
+Before=beatdropd.service
+ConditionPathExists=/proc/device-tree/chosen/apple,acoustic-id
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/beatdropd-ensure-config
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

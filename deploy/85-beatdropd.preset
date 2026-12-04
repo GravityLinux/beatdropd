@@ -1,0 +1,2 @@
+enable beatdropd-setup.service
+enable beatdropd.service

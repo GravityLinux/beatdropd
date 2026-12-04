@@ -1,7 +1,8 @@
 [Unit]
 Description=Gravity Speaker Protection and Acoustic DSP Daemon
 Documentation=https://github.com/GravityLinux
-After=local-fs.target sound.target
+After=local-fs.target sound.target beatdropd-setup.service
+Wants=beatdropd-setup.service
 ConditionPathExists=/proc/device-tree/chosen/apple,acoustic-id
 StartLimitIntervalSec=60
 StartLimitBurst=5

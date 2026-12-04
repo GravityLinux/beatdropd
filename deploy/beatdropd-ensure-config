@@ -1,0 +1,107 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Ensure compiled AID<n>.json speaker tuning config exists in /var/lib/beatdropd
+# before beatdropd.service starts. Runs offline against Tier 1 (<ESP>/gravity/all_firmware.tar.gz)
+# first, falling back to Tier 2 (local macOS volume) and Tier 3 (Apple OTA CDN).
+
+set -u
+
+STATE_DIR="${1:-/var/lib/beatdropd}"
+EXTRACTOR="/usr/bin/gravity-beatdrop-extract"
+
+[ -d /proc/device-tree ] || exit 0
+[ -x "$EXTRACTOR" ] || exit 0
+
+if [ -r /usr/share/gravity-scripts/functions.sh ]; then
+    # shellcheck source=/dev/null
+    . /usr/share/gravity-scripts/functions.sh
+fi
+
+read_acoustic_id() {
+    if command -v get_acoustic_id >/dev/null 2>&1; then
+        get_acoustic_id /proc/device-tree
+        return $?
+    fi
+    p="/proc/device-tree/chosen/apple,acoustic-id"
+    if [ -r "$p" ] && [ "$(wc -c < "$p")" -eq 4 ]; then
+        set -- $(od -An -tu1 "$p")
+        if [ "$#" -eq 4 ]; then
+            printf '%u\n' "$(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+aid="$(read_acoustic_id 2>/dev/null || true)"
+[ -n "$aid" ] || exit 0
+
+has_config() {
+    for f in \
+        "$STATE_DIR/AID${aid}.json" \
+        "$STATE_DIR/AID${aid}_spk"*.json \
+        "$STATE_DIR/AID${aid}-"*.json
+    do
+        [ -s "$f" ] && return 0
+    done
+    return 1
+}
+
+if has_config; then
+    exit 0
+fi
+
+mkdir -p "$STATE_DIR"
+
+esp_dir=""
+umount_esp=0
+cleanup() {
+    if [ "$umount_esp" = 1 ] && [ -n "$esp_dir" ]; then
+        umount "$esp_dir" 2>/dev/null || :
+    fi
+    if [ -n "$esp_dir" ] && [ -d "$esp_dir" ]; then
+        rmdir "$esp_dir" 2>/dev/null || :
+    fi
+}
+trap cleanup EXIT
+
+all_fw=""
+if command -v mount_sys_esp >/dev/null 2>&1; then
+    esp_dir="$(mktemp -d /run/beatdropd-esp.XXXXXX)"
+    # Run mount_sys_esp in a subshell so its internal `set -e` cannot abort this script.
+    if ( mount_sys_esp "$esp_dir" >/dev/null 2>&1 ); then
+        umount_esp=1
+        if [ -f "$esp_dir/gravity/all_firmware.tar.gz" ]; then
+            all_fw="$esp_dir/gravity/all_firmware.tar.gz"
+        fi
+    fi
+fi
+
+# Tier 1: offline extraction from installer-staged all_firmware.tar.gz on the System ESP.
+if [ -n "$all_fw" ]; then
+    "$EXTRACTOR" --output-dir "$STATE_DIR" --all-firmware "$all_fw" || :
+fi
+
+# Tier 2 / Tier 3 fallback if Tier 1 did not provide tunings for this AcousticID.
+if ! has_config; then
+    "$EXTRACTOR" --output-dir "$STATE_DIR" --fetch-apple || :
+fi
+
+if id -u beatdropd >/dev/null 2>&1; then
+    chown beatdropd:beatdropd "$STATE_DIR" 2>/dev/null || :
+    for f in \
+        "$STATE_DIR/AID${aid}.json" \
+        "$STATE_DIR/AID${aid}_spk"*.json \
+        "$STATE_DIR/AID${aid}-"*.json
+    do
+        if [ -e "$f" ]; then
+            chown beatdropd:beatdropd "$f" 2>/dev/null || :
+            chmod 0644 "$f" 2>/dev/null || :
+        fi
+    done
+fi
+
+if ! has_config; then
+    echo "beatdropd-ensure-config: failed to extract AID${aid} speaker config into $STATE_DIR" >&2
+    exit 1
+fi
