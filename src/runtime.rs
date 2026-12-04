@@ -425,10 +425,16 @@ where
                     }
                     mixer_initialized = true;
                 }
-                if let Err(e) = lease.verify_amp_gain(&gain_targets) {
-                    let _ = lease.mute();
-                    loop_result = Err(RuntimeError::Lease(e));
-                    break;
+                match lease.verify_amp_gain(&gain_targets) {
+                    Ok(Some(hw_vfs)) => {
+                        pipeline.safety_mut().set_hw_volts_full_scale(hw_vfs);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = lease.mute();
+                        loop_result = Err(RuntimeError::Lease(e));
+                        break;
+                    }
                 }
                 if let Err(e) = output.prepare() {
                     let _ = lease.mute();
@@ -453,11 +459,17 @@ where
                     loop_result = Err(e);
                     break;
                 }
-                if let Err(e) = lease.verify_amp_gain(&gain_targets) {
-                    let _ = output.drop_stream();
-                    let _ = lease.mute();
-                    loop_result = Err(RuntimeError::Lease(e));
-                    break;
+                match lease.verify_amp_gain(&gain_targets) {
+                    Ok(Some(hw_vfs)) => {
+                        pipeline.safety_mut().set_hw_volts_full_scale(hw_vfs);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = output.drop_stream();
+                        let _ = lease.mute();
+                        loop_result = Err(RuntimeError::Lease(e));
+                        break;
+                    }
                 }
             }
 
