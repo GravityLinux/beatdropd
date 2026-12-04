@@ -2699,4 +2699,61 @@ mod tests {
             "expected measured R ~4.05 ohm, got {r:.3}"
         );
     }
+
+    #[test]
+    fn per_driver_hw_vfs_uses_conservative_max_and_isolates_drivers() {
+        use crate::lease::{DriverGainTarget, resolve_per_driver_hw_vfs};
+
+        let targets = vec![
+            DriverGainTarget {
+                name: "lw".to_string(),
+                is_tweeter: false,
+                is_left: true,
+                is_right: false,
+                volts_full_scale: 11.9,
+            },
+            DriverGainTarget {
+                name: "lt".to_string(),
+                is_tweeter: true,
+                is_left: true,
+                is_right: false,
+                volts_full_scale: 11.9,
+            },
+            DriverGainTarget {
+                name: "rw".to_string(),
+                is_tweeter: false,
+                is_left: false,
+                is_right: true,
+                volts_full_scale: 11.9,
+            },
+            DriverGainTarget {
+                name: "rt".to_string(),
+                is_tweeter: true,
+                is_left: false,
+                is_right: true,
+                volts_full_scale: 11.9,
+            },
+        ];
+
+        // Lowering tweeter gain (5.02 Vpk) must never reduce woofer modeled Vfs (11.90 / 8.42 Vpk),
+        // and dual woofers on the same side take the conservative maximum (11.90 Vpk, not 5.02 Vpk).
+        let readings = vec![
+            ("Left Tweeter Amp Gain Volume".to_string(), 5.02),
+            ("Left Woofer 1 Amp Gain Volume".to_string(), 5.02),
+            ("Left Woofer 2 Amp Gain Volume".to_string(), 11.90),
+            ("Right Tweeter Amp Gain Volume".to_string(), 5.02),
+            ("Right Woofer Amp Gain Volume".to_string(), 8.42),
+        ];
+        let resolved = resolve_per_driver_hw_vfs(&readings, &targets).unwrap();
+        assert_eq!(resolved, vec![11.90, 5.02, 8.42, 5.02]);
+
+        // Unmatched driver falls back to conservative global max, never min.
+        let partial = vec![
+            ("Left Tweeter Amp Gain Volume".to_string(), 5.02),
+            ("Left Woofer Amp Gain Volume".to_string(), 11.90),
+        ];
+        let resolved_partial = resolve_per_driver_hw_vfs(&partial, &targets).unwrap();
+        assert_eq!(resolved_partial, vec![11.90, 5.02, 11.90, 11.90]);
+        assert!(resolve_per_driver_hw_vfs(&[], &targets).is_none());
+    }
 }

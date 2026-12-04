@@ -163,6 +163,27 @@ impl DriverGainTarget {
     }
 }
 
+fn amp_control_matches_target(ctl_name: &str, t: &DriverGainTarget) -> bool {
+    let lc = ctl_name.to_ascii_lowercase();
+    let want_tw = lc.contains("tweeter");
+    let want_wf = lc.contains("woofer");
+    let want_l = lc.contains("left");
+    let want_r = lc.contains("right");
+    if want_tw && !t.is_tweeter {
+        return false;
+    }
+    if want_wf && t.is_tweeter {
+        return false;
+    }
+    if want_l && t.is_right && !t.is_left {
+        return false;
+    }
+    if want_r && t.is_left && !t.is_right {
+        return false;
+    }
+    true
+}
+
 /// Resolve the conservative (minimum matching) configured `volts_full_scale` for a
 /// hardware ALSA `* Amp Gain Volume` control name.
 pub(crate) fn expected_vfs_for_amp_control(
@@ -172,24 +193,9 @@ pub(crate) fn expected_vfs_for_amp_control(
     if targets.is_empty() {
         return None;
     }
-    let lc = ctl_name.to_ascii_lowercase();
-    let want_tw = lc.contains("tweeter");
-    let want_wf = lc.contains("woofer");
-    let want_l = lc.contains("left");
-    let want_r = lc.contains("right");
-
     let mut min_vfs = f64::INFINITY;
     for t in targets {
-        if want_tw && !t.is_tweeter {
-            continue;
-        }
-        if want_wf && t.is_tweeter {
-            continue;
-        }
-        if want_l && t.is_right && !t.is_left {
-            continue;
-        }
-        if want_r && t.is_left && !t.is_right {
+        if !amp_control_matches_target(ctl_name, t) {
             continue;
         }
         if t.volts_full_scale.is_finite() && t.volts_full_scale > 0.0 {
@@ -206,6 +212,45 @@ pub(crate) fn expected_vfs_for_amp_control(
         .filter(|v| v.is_finite() && *v > 0.0)
         .fold(f64::INFINITY, f64::min);
     global_min.is_finite().then_some(global_min)
+}
+
+/// Map `(control_name, hw_vfs_vpk)` readbacks onto per-driver active hardware `V_peak` limits.
+///
+/// For safety conservatism:
+/// - Each driver takes the **maximum** `hw_vfs` among all ALSA amp gain controls matching that
+///   driver (never the global minimum across unrelated drivers, so lowering a tweeter's gain can
+///   never undercount a woofer's thermal/excursion voltage).
+/// - Any driver that did not match a specific named control falls back to the **global maximum**
+///   across all observed speaker amp controls.
+/// - Returns `None` when no valid readings are present (e.g. AOP-managed boards).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn resolve_per_driver_hw_vfs(
+    readings: &[(String, f64)],
+    targets: &[DriverGainTarget],
+) -> Option<Vec<f64>> {
+    if readings.is_empty() || targets.is_empty() {
+        return None;
+    }
+    let mut per_driver: Vec<Option<f64>> = vec![None; targets.len()];
+    let mut global_max: Option<f64> = None;
+    for (name, hw_vfs) in readings {
+        if !hw_vfs.is_finite() || *hw_vfs <= 0.0 {
+            continue;
+        }
+        global_max = Some(global_max.map_or(*hw_vfs, |m| m.max(*hw_vfs)));
+        for (slot, target) in per_driver.iter_mut().zip(targets.iter()) {
+            if amp_control_matches_target(name, target) {
+                *slot = Some(slot.map_or(*hw_vfs, |m| m.max(*hw_vfs)));
+            }
+        }
+    }
+    let fallback = global_max?;
+    Some(
+        per_driver
+            .into_iter()
+            .map(|v| v.unwrap_or(fallback))
+            .collect(),
+    )
 }
 
 /// Abstract instant-mute lease interface (standard Linux ALSA control or in-process mock).
@@ -225,9 +270,10 @@ pub trait SpeakerLease: Send {
     }
     /// Read back speaker amplifier gain controls and verify each driver's hardware Vfs
     /// does not exceed its configured `volts_full_scale` or the kernel-enforced gain cap.
-    /// Returns the minimum active hardware full-scale voltage (`V_peak`) across speaker amps
-    /// when discrete ALSA amp gain controls are exposed (`None` on AOP-managed boards).
-    fn verify_amp_gain(&self, _targets: &[DriverGainTarget]) -> Result<Option<f64>, LeaseError> {
+    /// Returns per-driver active hardware full-scale voltages (`V_peak`, matching `targets`
+    /// order, using conservative per-driver max) when discrete ALSA amp gain controls are
+    /// exposed (`None` on AOP-managed boards).
+    fn verify_amp_gain(&self, _targets: &[DriverGainTarget]) -> Result<Option<Vec<f64>>, LeaseError> {
         Ok(None)
     }
 }
@@ -321,7 +367,7 @@ pub mod linux {
     use super::{
         DEFAULT_WATCHDOG_MS, DriverGainTarget, LeaseError, LeaseParams, LeaseStatus,
         SPEAKER_CHMAP_KCTL, SPEAKER_FAULT_KCTL, SPEAKER_MAGIC_STRICT, SPEAKER_UNLOCK_KCTL,
-        SpeakerLease, expected_vfs_for_amp_control,
+        SpeakerLease, expected_vfs_for_amp_control, resolve_per_driver_hw_vfs,
     };
 
     // Standard Linux `<uapi/sound/asound.h>` constants and ABI structs (zero custom UAPI).
@@ -747,7 +793,7 @@ pub mod linux {
             Ok(Some(slots))
         }
 
-        fn verify_amp_gain(&self, targets: &[DriverGainTarget]) -> Result<Option<f64>, LeaseError> {
+        fn verify_amp_gain(&self, targets: &[DriverGainTarget]) -> Result<Option<Vec<f64>>, LeaseError> {
             let mut list: SndCtlElemList = unsafe { std::mem::zeroed() };
             if unsafe {
                 libc::ioctl(
@@ -788,7 +834,7 @@ pub mod linux {
 
             let mut saw_speaker_vol_ctl = false;
             let mut checked_amp_gain = 0usize;
-            let mut min_hw_vfs: Option<f64> = None;
+            let mut readings: Vec<(String, f64)> = Vec::new();
             for &id in &ids[..(list.used as usize).min(total)] {
                 if id.iface != SNDRV_CTL_ELEM_IFACE_MIXER {
                     continue;
@@ -864,7 +910,7 @@ pub mod linux {
                     )));
                 }
                 if hw_vfs.is_finite() && hw_vfs > 0.0 {
-                    min_hw_vfs = Some(min_hw_vfs.map_or(hw_vfs, |m| m.min(hw_vfs)));
+                    readings.push((name.to_string(), hw_vfs));
                 }
                 checked_amp_gain += 1;
             }
@@ -876,7 +922,7 @@ pub mod linux {
                         .to_string(),
                 ));
             }
-            Ok(min_hw_vfs)
+            Ok(resolve_per_driver_hw_vfs(&readings, targets))
         }
     }
 

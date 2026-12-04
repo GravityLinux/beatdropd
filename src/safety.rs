@@ -1039,12 +1039,21 @@ impl SafetyEngine {
         self.power_rail.update(0.0, n_ch, dt);
     }
 
+    #[allow(dead_code)]
     pub fn set_hw_volts_full_scale(&mut self, hw_vfs: f64) {
         if !hw_vfs.is_finite() || hw_vfs <= 0.0 {
             return;
         }
-        for ch in &mut self.channels {
-            let eff = ch.config_volts_full_scale.min(hw_vfs);
+        let uniform = vec![hw_vfs; self.channels.len()];
+        self.set_per_driver_hw_volts_full_scale(&uniform);
+    }
+
+    pub fn set_per_driver_hw_volts_full_scale(&mut self, hw_vfs: &[f64]) {
+        for (ch, &vfs) in self.channels.iter_mut().zip(hw_vfs.iter()) {
+            if !vfs.is_finite() || vfs <= 0.0 {
+                continue;
+            }
+            let eff = ch.config_volts_full_scale.min(vfs);
             ch.thermal.set_volts_full_scale(eff);
             ch.excursion.set_volts_full_scale(eff);
             ch.vel_excursion.set_volts_full_scale(eff);

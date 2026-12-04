@@ -432,7 +432,7 @@ where
                 }
                 match lease.verify_amp_gain(&gain_targets) {
                     Ok(Some(hw_vfs)) => {
-                        pipeline.safety_mut().set_hw_volts_full_scale(hw_vfs);
+                        pipeline.safety_mut().set_per_driver_hw_volts_full_scale(&hw_vfs);
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -469,7 +469,7 @@ where
                 }
                 match lease.verify_amp_gain(&gain_targets) {
                     Ok(Some(hw_vfs)) => {
-                        pipeline.safety_mut().set_hw_volts_full_scale(hw_vfs);
+                        pipeline.safety_mut().set_per_driver_hw_volts_full_scale(&hw_vfs);
                     }
                     Ok(None) => {}
                     Err(e) => {
