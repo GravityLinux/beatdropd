@@ -365,6 +365,7 @@ struct DriverChannel {
     name: String,
     fast_link_group: Option<u8>,
     thermal_link_group: Option<u8>,
+    config_volts_full_scale: f64,
     effective_amp_limit: f64,
     control_displacement: bool,
     control_velocity: bool,
@@ -459,6 +460,7 @@ impl DriverChannel {
             name: spec.name.clone(),
             fast_link_group: spec.link_group,
             thermal_link_group: spec.thermal_link_group,
+            config_volts_full_scale: spec.amp.volts_full_scale,
             effective_amp_limit: eff_amp,
             control_displacement: spec.mechanical.control_displacement,
             control_velocity: spec.mechanical.control_velocity
@@ -1035,6 +1037,20 @@ impl SafetyEngine {
             ch.audio_post_excursion.reset_cold_rdc();
         }
         self.power_rail.update(0.0, n_ch, dt);
+    }
+
+    pub fn set_hw_volts_full_scale(&mut self, hw_vfs: f64) {
+        if !hw_vfs.is_finite() || hw_vfs <= 0.0 {
+            return;
+        }
+        for ch in &mut self.channels {
+            let eff = ch.config_volts_full_scale.min(hw_vfs);
+            ch.thermal.set_volts_full_scale(eff);
+            ch.excursion.set_volts_full_scale(eff);
+            ch.vel_excursion.set_volts_full_scale(eff);
+            ch.la_post_excursion.set_volts_full_scale(eff);
+            ch.audio_post_excursion.set_volts_full_scale(eff);
+        }
     }
 
     #[allow(dead_code)]

@@ -2658,4 +2658,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn amp_spec_default_tas2764_sense_scales_and_hw_vfs_sync() {
+        let mut cfg = sample_device_config(SenseMode::ClosedLoop);
+        let drv = &cfg.safety.drivers[0];
+        assert!((drv.amp.sense_v_scale() - (14.0 / 32_768.0)).abs() < 1e-7);
+        assert!((drv.amp.sense_i_scale() - (3.75 / 32_768.0)).abs() < 1e-7);
+
+        // Verify set_hw_volts_full_scale clamps downward to kernel-capped amp Vfs (e.g. J713 step 9 = 8.42 Vpk)
+        // and never exceeds the configured volts_full_scale (11.9 Vpk).
+        cfg.safety.drivers[0].unit_calibration = Some(crate::config::UnitCalibration {
+            r_ref_ohms: 4.0,
+            t_ref_c: 25.0,
+        });
+        let mut engine = SafetyEngine::new(&cfg.safety, 48_000).unwrap();
+        let hw_vfs_step9 = 10.0_f64.powf(15.5 / 20.0) * std::f64::consts::SQRT_2; // 8.424 Vpk
+        engine.set_hw_volts_full_scale(hw_vfs_step9);
+        let n = 256;
+        let pcm: Vec<f32> = (0..n)
+            .map(|i| (0.25 * (2.0 * PI * 80.0 * i as f64 / 48_000.0).sin()) as f32)
+            .collect();
+        let v_sense: Vec<f32> = pcm.iter().map(|&s| (s as f64 * hw_vfs_step9) as f32).collect();
+        let i_sense: Vec<f32> = v_sense.iter().map(|&v| v / 4.05).collect();
+        let mut ch0 = pcm.clone();
+        let mut ch1 = vec![0.0_f32; n];
+        let mut ch2 = vec![0.0_f32; n];
+        let mut ch3 = vec![0.0_f32; n];
+        for _ in 0..4 {
+            ch0.copy_from_slice(&pcm);
+            let mut bufs: [&mut [f32]; 4] = [&mut ch0, &mut ch1, &mut ch2, &mut ch3];
+            let vi = [Some((v_sense.as_slice(), i_sense.as_slice())), None, None, None];
+            engine.process_planar(&mut bufs, Some(&vi));
+        }
+        let r = engine.telemetry()[0]
+            .thermal
+            .last_measured_r_ohms
+            .expect("closed-loop V/I at step-9 hardware Vfs must be accepted after set_hw_volts_full_scale");
+        assert!(
+            (r - 4.05).abs() < 0.15,
+            "expected measured R ~4.05 ohm, got {r:.3}"
+        );
+    }
 }

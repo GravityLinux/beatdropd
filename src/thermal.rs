@@ -197,6 +197,12 @@ impl ThermalModel {
         self.volts_full_scale
     }
 
+    pub fn set_volts_full_scale(&mut self, vfs: f64) {
+        if vfs.is_finite() && vfs > 0.0 {
+            self.volts_full_scale = vfs;
+        }
+    }
+
     /// Restore persisted state, decaying temperatures analytically by elapsed time.
     /// If `elapsed_s <= 0` (or clock jumped backwards), preserves temperatures conservatively.
     #[allow(dead_code)]

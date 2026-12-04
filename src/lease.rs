@@ -225,8 +225,10 @@ pub trait SpeakerLease: Send {
     }
     /// Read back speaker amplifier gain controls and verify each driver's hardware Vfs
     /// does not exceed its configured `volts_full_scale` or the kernel-enforced gain cap.
-    fn verify_amp_gain(&self, _targets: &[DriverGainTarget]) -> Result<(), LeaseError> {
-        Ok(())
+    /// Returns the minimum active hardware full-scale voltage (`V_peak`) across speaker amps
+    /// when discrete ALSA amp gain controls are exposed (`None` on AOP-managed boards).
+    fn verify_amp_gain(&self, _targets: &[DriverGainTarget]) -> Result<Option<f64>, LeaseError> {
+        Ok(None)
     }
 }
 
@@ -745,7 +747,7 @@ pub mod linux {
             Ok(Some(slots))
         }
 
-        fn verify_amp_gain(&self, targets: &[DriverGainTarget]) -> Result<(), LeaseError> {
+        fn verify_amp_gain(&self, targets: &[DriverGainTarget]) -> Result<Option<f64>, LeaseError> {
             let mut list: SndCtlElemList = unsafe { std::mem::zeroed() };
             if unsafe {
                 libc::ioctl(
@@ -786,6 +788,7 @@ pub mod linux {
 
             let mut saw_speaker_vol_ctl = false;
             let mut checked_amp_gain = 0usize;
+            let mut min_hw_vfs: Option<f64> = None;
             for &id in &ids[..(list.used as usize).min(total)] {
                 if id.iface != SNDRV_CTL_ELEM_IFACE_MIXER {
                     continue;
@@ -846,8 +849,9 @@ pub mod linux {
                         "{name} readback {val} exceeds kernel cap {max_cap}"
                     )));
                 }
-                // TAS2764/SN012776 analog gain register step: 11.0 + 0.5*val dBV_peak -> Vpeak.
-                let hw_vfs = 10.0_f64.powf((11.0 + 0.5 * (val as f64)) / 20.0);
+                // TAS2764/SN012776 analog gain register step: 11.0 + 0.5*val dBV_rms -> Vpeak.
+                let hw_vfs = 10.0_f64.powf((11.0 + 0.5 * (val as f64)) / 20.0)
+                    * std::f64::consts::SQRT_2;
                 let expected_vfs = expected_vfs_for_amp_control(name, targets).ok_or_else(|| {
                     LeaseError::HardwareMismatch(format!(
                         "no valid configured volts_full_scale for {name}"
@@ -856,8 +860,11 @@ pub mod linux {
                 // Tight per-driver ceiling (<= 1.05x, strictly below one 0.5 dB step).
                 if hw_vfs > expected_vfs * 1.05 {
                     return Err(LeaseError::HardwareMismatch(format!(
-                        "{name} hardware Vfs ({hw_vfs:.2} V at step {val}) exceeds per-driver config volts_full_scale ({expected_vfs:.2} V)"
+                        "{name} hardware Vfs ({hw_vfs:.2} Vpk at step {val}) exceeds per-driver config volts_full_scale ({expected_vfs:.2} Vpk)"
                     )));
+                }
+                if hw_vfs.is_finite() && hw_vfs > 0.0 {
+                    min_hw_vfs = Some(min_hw_vfs.map_or(hw_vfs, |m| m.min(hw_vfs)));
                 }
                 checked_amp_gain += 1;
             }
@@ -869,7 +876,7 @@ pub mod linux {
                         .to_string(),
                 ));
             }
-            Ok(())
+            Ok(min_hw_vfs)
         }
     }
 

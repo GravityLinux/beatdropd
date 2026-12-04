@@ -125,6 +125,12 @@ impl ExcursionModel {
         }
     }
 
+    pub fn set_volts_full_scale(&mut self, vfs: f64) {
+        if vfs.is_finite() && vfs > 0.0 {
+            self.volts_full_scale = vfs;
+        }
+    }
+
     /// Non-mutating one-sample lookahead of `(excursion_ratio, velocity_ratio)` for post-filter
     /// feedback safety guard (H9 fix).
     #[inline]
