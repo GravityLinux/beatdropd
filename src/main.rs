@@ -2595,4 +2595,67 @@ mod tests {
         );
         let _ = std::fs::remove_file(&err_state);
     }
+
+    #[test]
+    fn thermal_vi_accepts_dma_skewed_transients_and_rejects_miscaled_sense() {
+        let mut drv = sample_driver("lw", "spA0", 0, false, SenseMode::ClosedLoop);
+        drv.unit_calibration = Some(crate::config::UnitCalibration {
+            r_ref_ohms: 4.0,
+            t_ref_c: 25.0,
+        });
+        let mut thermal = ThermalModel::new(&drv, 48_000);
+        let n = 256;
+        let dt = n as f64 / 48_000.0;
+        let vfs = drv.amp.volts_full_scale;
+        let sine = |amp: f64| -> Vec<f32> {
+            (0..n)
+                .map(|i| (amp * (2.0 * PI * 120.0 * i as f64 / 48_000.0).sin()) as f32)
+                .collect()
+        };
+        let pcm_loud = sine(0.30);
+        let pcm_quiet = sine(0.05);
+        let v_loud: Vec<f32> = pcm_loud.iter().map(|&s| (s as f64 * vfs) as f32).collect();
+        let i_loud: Vec<f32> = v_loud.iter().map(|&v| v / 4.2).collect();
+        let v_quiet: Vec<f32> = pcm_quiet.iter().map(|&s| (s as f64 * vfs) as f32).collect();
+        let i_quiet: Vec<f32> = v_quiet.iter().map(|&v| v / 4.2).collect();
+
+        let v_rms_loud = 0.30 * vfs / 2.0_f64.sqrt();
+        let v_rms_quiet = 0.05 * vfs / 2.0_f64.sqrt();
+        let p_loud = v_rms_loud * v_rms_loud / 4.2;
+        let p_quiet = v_rms_quiet * v_rms_quiet / 4.2;
+
+        for _ in 0..2 {
+            thermal.update_block_with_power_and_vcmd(
+                dt,
+                p_loud,
+                Some(v_rms_loud),
+                Some((&v_quiet, &i_quiet)),
+            );
+        }
+        thermal.update_block_with_power_and_vcmd(
+            dt,
+            p_quiet,
+            Some(v_rms_quiet),
+            Some((&v_loud, &i_loud)),
+        );
+        assert!(
+            thermal.telemetry().last_measured_r_ohms.is_some(),
+            "2-period DMA-skewed transient V/I must be accepted by cmd_v_hist window"
+        );
+
+        let v_bad: Vec<f32> = v_loud.iter().map(|&v| v * 2.0).collect();
+        for _ in 0..10 {
+            thermal.update_block_with_power_and_vcmd(
+                dt,
+                p_loud,
+                Some(v_rms_loud),
+                Some((&v_bad, &i_loud)),
+            );
+        }
+        assert!(
+            thermal.telemetry().vi_fallback_active,
+            "persistently 2x mis-scaled V-sense must trigger open-loop fallback"
+        );
+    }
+
 }

@@ -136,6 +136,9 @@ pub struct ThermalModel {
     last_measured_r: Option<f64>,
     last_measured_temp: Option<f64>,
     vi_fallback_active: bool,
+    cmd_v_hist: [f64; 6],
+    cmd_v_hist_idx: usize,
+    cmd_v_hist_len: usize,
 }
 
 impl ThermalModel {
@@ -176,6 +179,9 @@ impl ThermalModel {
             last_measured_r: None,
             last_measured_temp: None,
             vi_fallback_active: false,
+            cmd_v_hist: [0.0; 6],
+            cmd_v_hist_idx: 0,
+            cmd_v_hist_len: 0,
         }
     }
 
@@ -368,13 +374,30 @@ impl ThermalModel {
                         };
 
                         let v_rms = (sum_vv / n).sqrt();
-                        // Sanity-check sensed voltage against commanded PCM voltage so a scaled
-                        // or mismatched V-sense channel can never undercount real heating.
-                        let v_scale_plausible = match cmd_v_rms_v {
-                            Some(v_cmd) if v_cmd.is_finite() && v_cmd > 0.25 => {
-                                v_rms >= 0.85 * v_cmd && v_rms <= 1.25 * v_cmd
+                        if let Some(v_cmd) = cmd_v_rms_v {
+                            if v_cmd.is_finite() && v_cmd >= 0.0 {
+                                self.cmd_v_hist[self.cmd_v_hist_idx] = v_cmd;
+                                self.cmd_v_hist_idx =
+                                    (self.cmd_v_hist_idx + 1) % self.cmd_v_hist.len();
+                                if self.cmd_v_hist_len < self.cmd_v_hist.len() {
+                                    self.cmd_v_hist_len += 1;
+                                }
                             }
-                            _ => true,
+                        }
+                        // Sanity-check sensed voltage against the recent DMA pipeline window
+                        // of commanded PCM voltages (absorbs 1..4 period playback->sense skew
+                        // on transients while still catching scaled/mismatched V-sense).
+                        let v_scale_plausible = if self.cmd_v_hist_len > 0 {
+                            let slice = &self.cmd_v_hist[..self.cmd_v_hist_len];
+                            let v_min = slice.iter().copied().fold(f64::INFINITY, f64::min);
+                            let v_max = slice.iter().copied().fold(0.0_f64, f64::max);
+                            if v_max > 0.25 {
+                                v_rms >= 0.80 * v_min && v_rms <= 1.25 * v_max
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
                         };
 
                         let lf_valid = v_scale_plausible
