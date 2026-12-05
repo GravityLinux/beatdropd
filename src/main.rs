@@ -702,7 +702,7 @@ mod tests {
                 };
                 DspPipelineConfig {
                     stages: vec![
-                        DspStageConfig::VolumeTaper(taper.clone()),
+                        DspStageConfig::VolumeTaper(taper),
                         DspStageConfig::Route(RouteConfig {
                             outputs: vec![
                                 vec![RouteTap { src: 0, gain: 1.0 }],
@@ -711,11 +711,8 @@ mod tests {
                                 vec![RouteTap { src: 1, gain: 1.0 }],
                             ],
                         }),
-                        DspStageConfig::ToneBank(bank.clone()),
+                        DspStageConfig::ToneBank(bank),
                     ],
-                    volume_taper: Some(taper),
-                    tone3: Some(bank),
-                    ..Default::default()
                 }
             },
         }
@@ -1582,7 +1579,6 @@ mod tests {
                     output_gain_db: 0.0,
                 }),
             ],
-            ..Default::default()
         };
         cfg.safety.drivers = vec![sample_driver("mono", "spA0", 0, false, SenseMode::OpenLoop)];
         let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
@@ -1645,7 +1641,6 @@ mod tests {
                     delay_samples: 3,
                 }),
             ],
-            ..Default::default()
         };
         let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
         pipe.set_protection_enabled(false);
@@ -1792,7 +1787,6 @@ mod tests {
                     ],
                 }),
             ],
-            ..Default::default()
         };
 
         let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
@@ -1885,7 +1879,6 @@ mod tests {
                         4
                     ],
                 })],
-                ..Default::default()
             };
             cfg
         };
@@ -2396,16 +2389,14 @@ mod tests {
         let targets = vec![
             DriverGainTarget {
                 name: "w_l".into(),
-                is_tweeter: false,
-                is_left: true,
-                is_right: false,
+                role: DriverRole::Woofer,
+                side: ChannelSide::Left,
                 volts_full_scale: 14.0,
             },
             DriverGainTarget {
                 name: "t_l".into(),
-                is_tweeter: true,
-                is_left: true,
-                is_right: false,
+                role: DriverRole::Tweeter,
+                side: ChannelSide::Left,
                 volts_full_scale: 6.0,
             },
         ];
@@ -2715,30 +2706,26 @@ mod tests {
         let targets = vec![
             DriverGainTarget {
                 name: "lw".to_string(),
-                is_tweeter: false,
-                is_left: true,
-                is_right: false,
+                role: DriverRole::Woofer,
+                side: ChannelSide::Left,
                 volts_full_scale: 11.9,
             },
             DriverGainTarget {
                 name: "lt".to_string(),
-                is_tweeter: true,
-                is_left: true,
-                is_right: false,
+                role: DriverRole::Tweeter,
+                side: ChannelSide::Left,
                 volts_full_scale: 11.9,
             },
             DriverGainTarget {
                 name: "rw".to_string(),
-                is_tweeter: false,
-                is_left: false,
-                is_right: true,
+                role: DriverRole::Woofer,
+                side: ChannelSide::Right,
                 volts_full_scale: 11.9,
             },
             DriverGainTarget {
                 name: "rt".to_string(),
-                is_tweeter: true,
-                is_left: false,
-                is_right: true,
+                role: DriverRole::Tweeter,
+                side: ChannelSide::Right,
                 volts_full_scale: 11.9,
             },
         ];

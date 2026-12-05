@@ -120,13 +120,14 @@ pub enum LeaseError {
     HardwareMismatch(String),
 }
 
+use crate::config::{ChannelSide, DriverRole};
+
 /// Per-driver full-scale voltage expectation used by `verify_amp_gain` (H1).
 #[derive(Debug, Clone)]
 pub struct DriverGainTarget {
     pub name: String,
-    pub is_tweeter: bool,
-    pub is_left: bool,
-    pub is_right: bool,
+    pub role: DriverRole,
+    pub side: ChannelSide,
     pub volts_full_scale: f64,
 }
 
@@ -138,24 +139,17 @@ impl DriverGainTarget {
             .iter()
             .enumerate()
             .map(|(idx, d)| {
-                let lc = d.name.to_ascii_lowercase();
-                let is_tweeter = crate::config::is_tweeter_name(&d.name)
-                    || dsp_tw.get(idx).copied().unwrap_or(false);
-                let is_left = lc == "l"
-                    || lc == "lw"
-                    || lc == "lt"
-                    || lc.contains("_l")
-                    || lc.contains("left");
-                let is_right = lc == "r"
-                    || lc == "rw"
-                    || lc == "rt"
-                    || lc.contains("_r")
-                    || lc.contains("right");
+                let role = if d.role() == DriverRole::Tweeter
+                    || dsp_tw.get(idx).copied().unwrap_or(false)
+                {
+                    DriverRole::Tweeter
+                } else {
+                    DriverRole::Woofer
+                };
                 Self {
                     name: d.name.clone(),
-                    is_tweeter,
-                    is_left,
-                    is_right,
+                    role,
+                    side: d.side(),
                     volts_full_scale: d.amp.volts_full_scale,
                 }
             })
@@ -164,24 +158,12 @@ impl DriverGainTarget {
 }
 
 fn amp_control_matches_target(ctl_name: &str, t: &DriverGainTarget) -> bool {
-    let lc = ctl_name.to_ascii_lowercase();
-    let want_tw = lc.contains("tweeter");
-    let want_wf = lc.contains("woofer");
-    let want_l = lc.contains("left");
-    let want_r = lc.contains("right");
-    if want_tw && !t.is_tweeter {
-        return false;
+    if let Some(want_role) = DriverRole::from_alsa_label(ctl_name) {
+        if want_role != t.role {
+            return false;
+        }
     }
-    if want_wf && t.is_tweeter {
-        return false;
-    }
-    if want_l && t.is_right && !t.is_left {
-        return false;
-    }
-    if want_r && t.is_left && !t.is_right {
-        return false;
-    }
-    true
+    !ChannelSide::from_alsa_label(ctl_name).conflicts_with(t.side)
 }
 
 /// Resolve the conservative (minimum matching) configured `volts_full_scale` for a
@@ -298,52 +280,34 @@ pub(crate) fn verify_speaker_channel_map(
     // also enforce woofer L/R side matching; on spp3 plists that group w_l_1/w_l_2/w_r_1/w_r_2
     // before FreakJoin interleaving, verify all 4 woofers are woofers and verify tweeter sides.
     let check_6ch_woofer_sides = cfg.output_channels == 6 && {
-        let sides: Vec<Option<bool>> = cfg
+        let sides: Vec<ChannelSide> = cfg
             .safety
             .drivers
             .iter()
-            .filter(|d| !crate::config::is_tweeter_name(&d.name))
-            .map(|d| {
-                let lc = d.name.to_ascii_lowercase();
-                if lc.contains("_l") || lc.contains("left") {
-                    Some(true)
-                } else if lc.contains("_r") || lc.contains("right") {
-                    Some(false)
-                } else {
-                    None
-                }
-            })
+            .filter(|d| d.role() == DriverRole::Woofer)
+            .map(|d| d.side())
             .collect();
         sides.len() == 4 && sides[0] != sides[1]
     };
 
     for (idx, (hw, drv)) in hw_slots.iter().zip(cfg.safety.drivers.iter()).enumerate() {
-        let hw_lc = hw.to_ascii_lowercase();
-        let drv_lc = drv.name.to_ascii_lowercase();
-        let hw_is_tweeter = hw_lc.contains("tweeter");
-        let drv_is_tweeter = crate::config::is_tweeter_name(&drv.name)
-            || dsp_tweeters.get(idx).copied().unwrap_or(false);
-        if hw_is_tweeter != drv_is_tweeter {
+        let hw_role = DriverRole::from_alsa_label(hw).unwrap_or(DriverRole::Woofer);
+        let drv_role = if drv.role() == DriverRole::Tweeter
+            || dsp_tweeters.get(idx).copied().unwrap_or(false)
+        {
+            DriverRole::Tweeter
+        } else {
+            DriverRole::Woofer
+        };
+        if hw_role != drv_role {
             return Err(format!(
-                "channel {idx} role mismatch: hardware slot is '{hw}' (tweeter={hw_is_tweeter}) \
-                 but config driver '{}' has tweeter={drv_is_tweeter}",
+                "channel {idx} role mismatch: hardware slot is '{hw}' (role={hw_role:?}) \
+                 but config driver '{}' has role={drv_role:?}",
                 drv.name
             ));
         }
-        if hw_is_tweeter || cfg.output_channels <= 4 || check_6ch_woofer_sides {
-            let hw_left = hw_lc.contains("left");
-            let hw_right = hw_lc.contains("right");
-            let drv_left = drv_lc == "l"
-                || drv_lc == "lw"
-                || drv_lc == "lt"
-                || drv_lc.contains("_l")
-                || drv_lc.contains("left");
-            let drv_right = drv_lc == "r"
-                || drv_lc == "rw"
-                || drv_lc == "rt"
-                || drv_lc.contains("_r")
-                || drv_lc.contains("right");
-            if (hw_left && drv_right && !drv_left) || (hw_right && drv_left && !drv_right) {
+        if hw_role == DriverRole::Tweeter || cfg.output_channels <= 4 || check_6ch_woofer_sides {
+            if ChannelSide::from_alsa_label(hw).conflicts_with(drv.side()) {
                 return Err(format!(
                     "channel {idx} side mismatch: hardware slot is '{hw}' but config driver is '{}'",
                     drv.name

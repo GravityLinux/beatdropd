@@ -2165,27 +2165,8 @@ enum GenericStage {
     LsmResonators(Vec<Stage10ResonanceComp>),
 }
 
-#[derive(Debug)]
-enum PipelineBackend {
-    Legacy {
-        stage01_norm: Option<Stage01Norm>,
-        stage02_virt_bass: Option<Stage02VirtBass>,
-        stage03_tone1: Option<ToneBank>,
-        stage04_xtc: Option<Stage04Xtc>,
-        stage05_tone2: Option<ToneBank>,
-        stage06_volume_taper: Option<Stage06VolumeTaper>,
-        stage07_comp: Option<Stage07Comp>,
-        stage08_tone3: Option<ToneBank>,
-        stage09_control_freak: Vec<Stage09ControlFreak>,
-        stage10_resonance: Vec<Stage10ResonanceComp>,
-    },
-    Generic {
-        stages: Vec<GenericStage>,
-    },
-}
-
 // ---------------------------------------------------------------------------
-// Top-level SpeakerPipeline (Legacy 10-Stage + Generic .dspg Execution)
+// Top-level SpeakerPipeline (Unified `.dspg` Stage Graph Execution)
 // ---------------------------------------------------------------------------
 
 /// Complete clean-room macOS speaker pipeline + deterministic SafetyEngine.
@@ -2196,7 +2177,7 @@ pub struct SpeakerPipeline {
     protection_enabled: bool,
     buf_a: Vec<Vec<f32>>,
     buf_b: Vec<Vec<f32>>,
-    backend: PipelineBackend,
+    stages: Vec<GenericStage>,
     stage10_safety: SafetyEngine,
 }
 
@@ -2206,88 +2187,51 @@ impl SpeakerPipeline {
         let sr = cfg.sample_rate_hz as f64;
         let in_ch = cfg.input_channels;
         let out_ch = cfg.output_channels;
-        let d = &cfg.dsp;
 
-        let (backend, max_ch) = if d.stages.is_empty() {
-            let b = PipelineBackend::Legacy {
-                stage01_norm: d.norm.as_ref().map(|c| Stage01Norm::new(c, 2, sr)),
-                stage02_virt_bass: d.virt_bass.as_ref().map(|c| Stage02VirtBass::new(c, 2, sr)),
-                stage03_tone1: d.tone1.as_ref().map(|c| ToneBank::new(c, 2, sr)),
-                stage04_xtc: d.xtc.as_ref().map(Stage04Xtc::new),
-                stage05_tone2: d.tone2.as_ref().map(|c| ToneBank::new(c, 2, sr)),
-                stage06_volume_taper: d.volume_taper.as_ref().map(Stage06VolumeTaper::new),
-                stage07_comp: d
-                    .multiband_comp
-                    .as_ref()
-                    .map(|c| Stage07Comp::new(c, 2, sr)),
-                stage08_tone3: d.tone3.as_ref().map(|c| ToneBank::new(c, out_ch, sr)),
-                stage09_control_freak: d
-                    .control_freak
-                    .iter()
-                    .map(|c| Stage09ControlFreak::new(c, out_ch, sr))
-                    .collect(),
-                stage10_resonance: d
-                    .resonance_comp
-                    .iter()
-                    .map(|c| Stage10ResonanceComp::new(c, out_ch))
-                    .collect(),
+        let mut cur_ch = in_ch;
+        let mut max_ch = in_ch.max(out_ch);
+        let mut stages = Vec::with_capacity(cfg.dsp.stages.len());
+        for st in &cfg.dsp.stages {
+            let gs = match st {
+                DspStageConfig::Route(c) => {
+                    cur_ch = c.outputs.len();
+                    max_ch = max_ch.max(cur_ch);
+                    GenericStage::Route(StageRoute::new(c))
+                }
+                DspStageConfig::Norm(c) => GenericStage::Norm(Stage01Norm::new(c, cur_ch, sr)),
+                DspStageConfig::VirtBass(c) => {
+                    GenericStage::VirtBass(Stage02VirtBass::new(c, cur_ch, sr))
+                }
+                DspStageConfig::ToneBank(c) => {
+                    GenericStage::ToneBank(ToneBank::new(c, cur_ch, sr))
+                }
+                DspStageConfig::Xtc(c) => GenericStage::Xtc(Stage04Xtc::new(c)),
+                DspStageConfig::VarEq(c) => GenericStage::VarEq(StageVarEq::new(c, cur_ch, sr)),
+                DspStageConfig::VolumeTaper(c) => {
+                    GenericStage::VolumeTaper(Stage06VolumeTaper::new(c))
+                }
+                DspStageConfig::MbComp(c) => GenericStage::MbComp(Stage07Comp::new(c, cur_ch, sr)),
+                DspStageConfig::ControlFreak(c) => {
+                    GenericStage::ControlFreak(Stage09ControlFreak::new(c, cur_ch, sr))
+                }
+                DspStageConfig::Matrix(c) => {
+                    cur_ch = c.matrix.len();
+                    max_ch = max_ch.max(cur_ch);
+                    GenericStage::Matrix(StageMatrix::new(c))
+                }
+                DspStageConfig::Delay(c) => GenericStage::Delay(StageDelay::new(c, cur_ch)),
+                DspStageConfig::Gain(c) => GenericStage::Gain(StageGain::new(c)),
+                DspStageConfig::Buzz(c) => GenericStage::Buzz(StageBuzz::new(c, cur_ch)),
+                DspStageConfig::LowFlow(c) => GenericStage::LowFlow(StageLowFlow::new(c, cur_ch)),
+                DspStageConfig::LsmResonators { configs } => GenericStage::LsmResonators(
+                    configs
+                        .iter()
+                        .map(|rc| Stage10ResonanceComp::new(rc, cur_ch))
+                        .collect(),
+                ),
             };
-            (b, 2.max(out_ch))
-        } else {
-            let mut cur_ch = in_ch;
-            let mut max_c = in_ch.max(out_ch);
-            let mut stages = Vec::with_capacity(d.stages.len());
-            for st in &d.stages {
-                let gs = match st {
-                    DspStageConfig::Route(c) => {
-                        cur_ch = c.outputs.len();
-                        max_c = max_c.max(cur_ch);
-                        GenericStage::Route(StageRoute::new(c))
-                    }
-                    DspStageConfig::Norm(c) => GenericStage::Norm(Stage01Norm::new(c, cur_ch, sr)),
-                    DspStageConfig::VirtBass(c) => {
-                        GenericStage::VirtBass(Stage02VirtBass::new(c, cur_ch, sr))
-                    }
-                    DspStageConfig::ToneBank(c) => {
-                        GenericStage::ToneBank(ToneBank::new(c, cur_ch, sr))
-                    }
-                    DspStageConfig::Xtc(c) => GenericStage::Xtc(Stage04Xtc::new(c)),
-                    DspStageConfig::VarEq(c) => {
-                        GenericStage::VarEq(StageVarEq::new(c, cur_ch, sr))
-                    }
-                    DspStageConfig::VolumeTaper(c) => {
-                        GenericStage::VolumeTaper(Stage06VolumeTaper::new(c))
-                    }
-                    DspStageConfig::MbComp(c) => {
-                        GenericStage::MbComp(Stage07Comp::new(c, cur_ch, sr))
-                    }
-                    DspStageConfig::ControlFreak(c) => {
-                        GenericStage::ControlFreak(Stage09ControlFreak::new(c, cur_ch, sr))
-                    }
-                    DspStageConfig::Matrix(c) => {
-                        cur_ch = c.matrix.len();
-                        max_c = max_c.max(cur_ch);
-                        GenericStage::Matrix(StageMatrix::new(c))
-                    }
-                    DspStageConfig::Delay(c) => {
-                        GenericStage::Delay(StageDelay::new(c, cur_ch))
-                    }
-                    DspStageConfig::Gain(c) => GenericStage::Gain(StageGain::new(c)),
-                    DspStageConfig::Buzz(c) => GenericStage::Buzz(StageBuzz::new(c, cur_ch)),
-                    DspStageConfig::LowFlow(c) => {
-                        GenericStage::LowFlow(StageLowFlow::new(c, cur_ch))
-                    }
-                    DspStageConfig::LsmResonators { configs } => GenericStage::LsmResonators(
-                        configs
-                            .iter()
-                            .map(|rc| Stage10ResonanceComp::new(rc, cur_ch))
-                            .collect(),
-                    ),
-                };
-                stages.push(gs);
-            }
-            (PipelineBackend::Generic { stages }, max_c)
-        };
+            stages.push(gs);
+        }
 
         Ok(Self {
             input_channels: in_ch,
@@ -2299,7 +2243,7 @@ impl SpeakerPipeline {
             buf_b: (0..max_ch.max(2))
                 .map(|_| vec![0.0; MAX_BLOCK_FRAMES])
                 .collect(),
-            backend,
+            stages,
             stage10_safety: SafetyEngine::new(&cfg.safety, cfg.sample_rate_hz)?,
         })
     }
@@ -2419,198 +2363,142 @@ impl SpeakerPipeline {
             }
         }
 
-        match &mut self.backend {
-            PipelineBackend::Legacy {
-                stage01_norm,
-                stage02_virt_bass,
-                stage03_tone1,
-                stage04_xtc,
-                stage05_tone2,
-                stage06_volume_taper,
-                stage07_comp,
-                stage08_tone3,
-                stage09_control_freak,
-                stage10_resonance,
-            } => {
-                let (first, rest) = self.buf_a.split_at_mut(1);
-                let l = &mut first[0][..n];
-                let r = &mut rest[0][..n];
-                let mut taper_db: Option<f64> = None;
+        let mut active_is_a = true;
+        let mut cur_ch = self.input_channels;
+        let mut taper_db: Option<f64> = None;
+        let mut tone_idx = 0usize;
 
-                if let Some(s) = stage01_norm {
-                    let mut stereo = [&mut l[..], &mut r[..]];
-                    s.process(&mut stereo);
+        for st in self.stages.iter_mut() {
+            match st {
+                GenericStage::Route(r) => {
+                    let (src_v, dst_v) = if active_is_a {
+                        (&self.buf_a, &mut self.buf_b)
+                    } else {
+                        (&self.buf_b, &mut self.buf_a)
+                    };
+                    let mut src_refs: [&[f32]; 32] = [&[][..]; 32];
+                    for (d, s) in src_refs[..cur_ch].iter_mut().zip(src_v[..cur_ch].iter()) {
+                        *d = &s[..n];
+                    }
+                    let next_ch = r.outputs.len();
+                    let mut dst_refs: [&mut [f32]; 32] = std::array::from_fn(|_| &mut [][..]);
+                    for (d, s) in dst_refs[..next_ch].iter_mut().zip(dst_v[..next_ch].iter_mut()) {
+                        *d = &mut s[..n];
+                    }
+                    cur_ch = r.process(&src_refs[..cur_ch], &mut dst_refs[..next_ch]);
+                    active_is_a = !active_is_a;
                 }
-                if let Some(cb) = tap.as_deref_mut() {
-                    cb("01_Norm", &[&l[..], &r[..]]);
+                GenericStage::Matrix(m) => {
+                    let (src_v, dst_v) = if active_is_a {
+                        (&self.buf_a, &mut self.buf_b)
+                    } else {
+                        (&self.buf_b, &mut self.buf_a)
+                    };
+                    let mut src_refs: [&[f32]; 32] = [&[][..]; 32];
+                    for (d, s) in src_refs[..cur_ch].iter_mut().zip(src_v[..cur_ch].iter()) {
+                        *d = &s[..n];
+                    }
+                    let next_ch = m.matrix.len();
+                    let mut dst_refs: [&mut [f32]; 32] = std::array::from_fn(|_| &mut [][..]);
+                    for (d, s) in dst_refs[..next_ch].iter_mut().zip(dst_v[..next_ch].iter_mut()) {
+                        *d = &mut s[..n];
+                    }
+                    cur_ch = m.process(&src_refs[..cur_ch], &mut dst_refs[..next_ch]);
+                    active_is_a = !active_is_a;
                 }
-                if let Some(s) = stage02_virt_bass {
-                    let mut stereo = [&mut l[..], &mut r[..]];
-                    s.process(&mut stereo);
-                }
-                if let Some(cb) = tap.as_deref_mut() {
-                    cb("02_VirtBass", &[&l[..], &r[..]]);
-                }
-                if let Some(s) = stage03_tone1 {
-                    let mut stereo = [&mut l[..], &mut r[..]];
-                    s.process(&mut stereo, mvsc, taper_db);
-                }
-                if let Some(cb) = tap.as_deref_mut() {
-                    cb("03_Tone1", &[&l[..], &r[..]]);
-                }
-                if let Some(s) = stage04_xtc {
-                    s.process(l, r);
-                }
-                if let Some(cb) = tap.as_deref_mut() {
-                    cb("04_XTC", &[&l[..], &r[..]]);
-                }
-                if let Some(s) = stage05_tone2 {
-                    let mut stereo = [&mut l[..], &mut r[..]];
-                    s.process(&mut stereo, mvsc, taper_db);
-                }
-                if let Some(cb) = tap.as_deref_mut() {
-                    cb("05_Tone2", &[&l[..], &r[..]]);
-                }
-                if let Some(s) = stage06_volume_taper {
-                    let mut stereo = [&mut l[..], &mut r[..]];
-                    taper_db = Some(s.process(&mut stereo, mvsc));
-                }
-                if let Some(cb) = tap.as_deref_mut() {
-                    cb("06_AUVolumeTaper", &[&l[..], &r[..]]);
-                }
-                if let Some(s) = stage07_comp {
-                    let mut stereo = [&mut l[..], &mut r[..]];
-                    s.process(&mut stereo, taper_db);
-                }
-                if let Some(cb) = tap.as_deref_mut() {
-                    cb("07_Comp", &[&l[..], &r[..]]);
-                }
-
-                for (c, dst) in out_drivers.iter_mut().enumerate() {
-                    let src = if c % 2 == 0 { &l[..] } else { &r[..] };
-                    dst.copy_from_slice(src);
-                }
-
-                if let Some(s) = stage08_tone3 {
-                    s.process(out_drivers, mvsc, taper_db);
-                }
-                if let Some(cb) = tap.as_deref_mut() {
-                    let refs: Vec<&[f32]> = out_drivers.iter().map(|v| &v[..]).collect();
-                    cb("08_Tone3", &refs);
-                }
-                for cf in stage09_control_freak.iter_mut() {
-                    cf.process(out_drivers);
-                }
-                if let Some(cb) = tap.as_deref_mut() {
-                    let refs: Vec<&[f32]> = out_drivers.iter().map(|v| &v[..]).collect();
-                    cb("09_ControlFreak", &refs);
-                }
-                let apply_delay = !self.protection_enabled;
-                for res in stage10_resonance.iter_mut() {
-                    res.process(out_drivers, apply_delay);
-                }
-            }
-            PipelineBackend::Generic { stages } => {
-                let mut active_is_a = true;
-                let mut cur_ch = self.input_channels;
-                let mut taper_db: Option<f64> = None;
-
-                for st in stages.iter_mut() {
-                    match st {
-                        GenericStage::Route(r) => {
-                            let (src_v, dst_v) = if active_is_a {
-                                (&self.buf_a, &mut self.buf_b)
-                            } else {
-                                (&self.buf_b, &mut self.buf_a)
-                            };
-                            let mut src_refs: [&[f32]; 32] = [&[][..]; 32];
-                            for (d, s) in src_refs[..cur_ch].iter_mut().zip(src_v[..cur_ch].iter())
-                            {
-                                *d = &s[..n];
-                            }
-                            let next_ch = r.outputs.len();
-                            let mut dst_refs: [&mut [f32]; 32] =
-                                std::array::from_fn(|_| &mut [][..]);
-                            for (d, s) in
-                                dst_refs[..next_ch].iter_mut().zip(dst_v[..next_ch].iter_mut())
-                            {
-                                *d = &mut s[..n];
-                            }
-                            cur_ch = r.process(&src_refs[..cur_ch], &mut dst_refs[..next_ch]);
-                            active_is_a = !active_is_a;
+                in_place => {
+                    let cur_v = if active_is_a {
+                        &mut self.buf_a
+                    } else {
+                        &mut self.buf_b
+                    };
+                    let mut ch_refs: [&mut [f32]; 32] = std::array::from_fn(|_| &mut [][..]);
+                    for (d, s) in ch_refs[..cur_ch].iter_mut().zip(cur_v[..cur_ch].iter_mut()) {
+                        *d = &mut s[..n];
+                    }
+                    let sl = &mut ch_refs[..cur_ch];
+                    let tap_label: Option<&'static str> = match in_place {
+                        GenericStage::Norm(s) => {
+                            s.process(sl);
+                            Some("01_Norm")
                         }
-                        GenericStage::Matrix(m) => {
-                            let (src_v, dst_v) = if active_is_a {
-                                (&self.buf_a, &mut self.buf_b)
-                            } else {
-                                (&self.buf_b, &mut self.buf_a)
-                            };
-                            let mut src_refs: [&[f32]; 32] = [&[][..]; 32];
-                            for (d, s) in src_refs[..cur_ch].iter_mut().zip(src_v[..cur_ch].iter())
-                            {
-                                *d = &s[..n];
-                            }
-                            let next_ch = m.matrix.len();
-                            let mut dst_refs: [&mut [f32]; 32] =
-                                std::array::from_fn(|_| &mut [][..]);
-                            for (d, s) in
-                                dst_refs[..next_ch].iter_mut().zip(dst_v[..next_ch].iter_mut())
-                            {
-                                *d = &mut s[..n];
-                            }
-                            cur_ch = m.process(&src_refs[..cur_ch], &mut dst_refs[..next_ch]);
-                            active_is_a = !active_is_a;
+                        GenericStage::VirtBass(s) => {
+                            s.process(sl);
+                            Some("02_VirtBass")
                         }
-                        in_place => {
-                            let cur_v = if active_is_a {
-                                &mut self.buf_a
-                            } else {
-                                &mut self.buf_b
-                            };
-                            let mut ch_refs: [&mut [f32]; 32] =
-                                std::array::from_fn(|_| &mut [][..]);
-                            for (d, s) in
-                                ch_refs[..cur_ch].iter_mut().zip(cur_v[..cur_ch].iter_mut())
-                            {
-                                *d = &mut s[..n];
-                            }
-                            let sl = &mut ch_refs[..cur_ch];
-                            match in_place {
-                                GenericStage::Norm(s) => s.process(sl),
-                                GenericStage::VirtBass(s) => s.process(sl),
-                                GenericStage::ToneBank(s) => s.process(sl, mvsc, taper_db),
-                                GenericStage::Xtc(s) => s.process_planar(sl),
-                                GenericStage::VarEq(s) => s.process(sl, mvsc),
-                                GenericStage::VolumeTaper(s) => {
-                                    taper_db = Some(s.process(sl, mvsc));
-                                }
-                                GenericStage::MbComp(s) => s.process(sl, taper_db),
-                                GenericStage::ControlFreak(s) => s.process(sl),
-                                GenericStage::Delay(s) => s.process(sl),
-                                GenericStage::Gain(s) => s.process(sl),
-                                GenericStage::Buzz(s) => s.process(sl),
-                                GenericStage::LowFlow(s) => s.process(sl),
-                                GenericStage::LsmResonators(list) => {
-                                    let apply_delay = !self.protection_enabled;
-                                    for res in list.iter_mut() {
-                                        res.process(sl, apply_delay);
-                                    }
-                                }
-                                GenericStage::Route(_) | GenericStage::Matrix(_) => unreachable!(),
+                        GenericStage::ToneBank(s) => {
+                            s.process(sl, mvsc, taper_db);
+                            tone_idx += 1;
+                            match tone_idx {
+                                1 => Some("03_Tone1"),
+                                2 => Some("05_Tone2"),
+                                3 => Some("08_Tone3"),
+                                _ => None,
                             }
                         }
+                        GenericStage::Xtc(s) => {
+                            s.process_planar(sl);
+                            Some("04_XTC")
+                        }
+                        GenericStage::VarEq(s) => {
+                            s.process(sl, mvsc);
+                            None
+                        }
+                        GenericStage::VolumeTaper(s) => {
+                            taper_db = Some(s.process(sl, mvsc));
+                            Some("06_AUVolumeTaper")
+                        }
+                        GenericStage::MbComp(s) => {
+                            s.process(sl, taper_db);
+                            Some("07_Comp")
+                        }
+                        GenericStage::ControlFreak(s) => {
+                            s.process(sl);
+                            Some("09_ControlFreak")
+                        }
+                        GenericStage::Delay(s) => {
+                            s.process(sl);
+                            None
+                        }
+                        GenericStage::Gain(s) => {
+                            s.process(sl);
+                            None
+                        }
+                        GenericStage::Buzz(s) => {
+                            s.process(sl);
+                            None
+                        }
+                        GenericStage::LowFlow(s) => {
+                            s.process(sl);
+                            None
+                        }
+                        GenericStage::LsmResonators(list) => {
+                            let apply_delay = !self.protection_enabled;
+                            for res in list.iter_mut() {
+                                res.process(sl, apply_delay);
+                            }
+                            None
+                        }
+                        GenericStage::Route(_) | GenericStage::Matrix(_) => unreachable!(),
+                    };
+                    if let (Some(label), Some(cb)) = (tap_label, tap.as_deref_mut()) {
+                        let mut ro_refs: [&[f32]; 32] = [&[][..]; 32];
+                        for (d, s) in ro_refs[..cur_ch].iter_mut().zip(sl.iter()) {
+                            *d = &s[..];
+                        }
+                        cb(label, &ro_refs[..cur_ch]);
                     }
                 }
-
-                let final_v = if active_is_a {
-                    &self.buf_a
-                } else {
-                    &self.buf_b
-                };
-                for (c, dst) in out_drivers.iter_mut().enumerate() {
-                    dst.copy_from_slice(&final_v[c][..n]);
-                }
             }
+        }
+
+        let final_v = if active_is_a {
+            &self.buf_a
+        } else {
+            &self.buf_b
+        };
+        for (c, dst) in out_drivers.iter_mut().enumerate() {
+            dst.copy_from_slice(&final_v[c][..n]);
         }
 
         // Stage 10b: deterministic thermal + Thiele-Small excursion safety engine

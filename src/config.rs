@@ -633,27 +633,7 @@ pub struct SafetyConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DspPipelineConfig {
-    #[serde(default)]
-    pub norm: Option<NormConfig>,
-    #[serde(default)]
-    pub virt_bass: Option<VirtBassConfig>,
-    #[serde(default)]
-    pub tone1: Option<ToneBankConfig>,
-    #[serde(default)]
-    pub xtc: Option<XtcConfig>,
-    #[serde(default)]
-    pub tone2: Option<ToneBankConfig>,
-    #[serde(default)]
-    pub volume_taper: Option<VolumeTaperConfig>,
-    #[serde(default)]
-    pub multiband_comp: Option<MultibandCompConfig>,
-    #[serde(default)]
-    pub tone3: Option<ToneBankConfig>,
-    #[serde(default)]
-    pub control_freak: Vec<ControlFreakConfig>,
-    #[serde(default)]
-    pub resonance_comp: Vec<ResonanceBiquadConfig>,
-    /// Optional ordered generic `.dspg` execution stages; when non-empty, supersedes the fixed 10-stage layout.
+    /// Ordered `.dspg` execution stages.
     #[serde(default)]
     pub stages: Vec<DspStageConfig>,
 }
@@ -1039,123 +1019,251 @@ pub struct ResonanceBiquadConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Validation, SHA-256 verification & loading
+// Driver classification & validation helpers
 // ---------------------------------------------------------------------------
 
+/// Acoustic transducer role derived from a driver or ALSA control name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverRole {
+    Woofer,
+    Tweeter,
+}
+
+impl DriverRole {
+    /// Classify a configured driver name (`t_*`, `lt`, `rt`, `*tweeter*` -> `Tweeter`).
+    pub fn from_name(name: &str) -> Self {
+        let lc = name.to_ascii_lowercase();
+        if lc.starts_with("t_") || lc == "lt" || lc == "rt" || lc.contains("tweeter") {
+            Self::Tweeter
+        } else {
+            Self::Woofer
+        }
+    }
+
+    /// Classify an ALSA kcontrol or `"Speaker Channel Map"` label (`None` if unlabelled).
+    pub fn from_alsa_label(label: &str) -> Option<Self> {
+        let lc = label.to_ascii_lowercase();
+        if lc.contains("tweeter") {
+            Some(Self::Tweeter)
+        } else if lc.contains("woofer") {
+            Some(Self::Woofer)
+        } else {
+            None
+        }
+    }
+}
+
+/// Stereo side derived from a driver or ALSA control name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelSide {
+    Left,
+    Right,
+    Unassigned,
+}
+
+impl ChannelSide {
+    /// Classify a configured driver name (`l`, `lw`, `lt`, `*_l*`, `*left*` vs right).
+    pub fn from_name(name: &str) -> Self {
+        let lc = name.to_ascii_lowercase();
+        let left =
+            lc == "l" || lc == "lw" || lc == "lt" || lc.contains("_l") || lc.contains("left");
+        let right =
+            lc == "r" || lc == "rw" || lc == "rt" || lc.contains("_r") || lc.contains("right");
+        match (left, right) {
+            (true, false) => Self::Left,
+            (false, true) => Self::Right,
+            _ => Self::Unassigned,
+        }
+    }
+
+    /// Classify an ALSA kcontrol or `"Speaker Channel Map"` label.
+    pub fn from_alsa_label(label: &str) -> Self {
+        let lc = label.to_ascii_lowercase();
+        match (lc.contains("left"), lc.contains("right")) {
+            (true, false) => Self::Left,
+            (false, true) => Self::Right,
+            _ => Self::Unassigned,
+        }
+    }
+
+    /// Returns true if both sides are assigned and opposite (`Left` vs `Right`).
+    pub fn conflicts_with(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Left, Self::Right) | (Self::Right, Self::Left)
+        )
+    }
+}
+
+fn invalid_param(field: impl Into<String>, detail: impl Into<String>) -> ConfigError {
+    ConfigError::InvalidParam {
+        field: field.into(),
+        detail: detail.into(),
+    }
+}
+
+fn check_finite(field: impl Into<String>, v: f64) -> Result<(), ConfigError> {
+    if !v.is_finite() {
+        return Err(invalid_param(field, format!("must be finite, got {v}")));
+    }
+    Ok(())
+}
+
+fn check_finite_pos(field: impl Into<String>, v: f64) -> Result<(), ConfigError> {
+    if !v.is_finite() || v <= 0.0 {
+        return Err(invalid_param(
+            field,
+            format!("must be finite and > 0, got {v}"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_finite_nonneg(field: impl Into<String>, v: f64) -> Result<(), ConfigError> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(invalid_param(
+            field,
+            format!("must be finite and >= 0, got {v}"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_finite_range(
+    field: impl Into<String>,
+    v: f64,
+    lo: f64,
+    hi: f64,
+) -> Result<(), ConfigError> {
+    if !v.is_finite() || v < lo || v > hi {
+        return Err(invalid_param(
+            field,
+            format!("must be finite in {lo}..={hi}, got {v}"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_usize_range(
+    field: impl Into<String>,
+    v: usize,
+    lo: usize,
+    hi: usize,
+) -> Result<(), ConfigError> {
+    if v < lo || v > hi {
+        return Err(invalid_param(
+            field,
+            format!("must be in {lo}..={hi}, got {v}"),
+        ));
+    }
+    Ok(())
+}
+
 impl DriverSafetySpec {
+    pub fn role(&self) -> DriverRole {
+        DriverRole::from_name(&self.name)
+    }
+
+    pub fn side(&self) -> ChannelSide {
+        ChannelSide::from_name(&self.name)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
-        let check_pos = |field: &str, v: f64| -> Result<(), ConfigError> {
-            if !v.is_finite() || v <= 0.0 {
-                return Err(ConfigError::InvalidParam {
-                    field: format!("{}.{field}", self.name),
-                    detail: format!("must be finite and > 0, got {v}"),
-                });
-            }
-            Ok(())
-        };
-        check_pos("thermal.r_coil_k_per_w", self.thermal.r_coil_k_per_w)?;
-        check_pos("thermal.tau_coil_s", self.thermal.tau_coil_s)?;
-        check_pos("thermal.r_magnet_k_per_w", self.thermal.r_magnet_k_per_w)?;
-        check_pos("thermal.tau_magnet_s", self.thermal.tau_magnet_s)?;
-        check_pos("thermal.alpha_20c", self.thermal.alpha_20c)?;
-        check_pos("mechanical.rdc_ohms", self.mechanical.rdc_ohms)?;
-        check_pos("mechanical.bl_tm", self.mechanical.bl_tm)?;
-        check_pos("mechanical.mms_kg", self.mechanical.mms_kg)?;
-        check_pos("mechanical.rms_kg_per_s", self.mechanical.rms_kg_per_s)?;
-        check_pos("mechanical.kms_n_per_m", self.mechanical.kms_n_per_m)?;
-        check_pos("mechanical.x_max_m", self.mechanical.x_max_m)?;
-        check_pos("mechanical.amplitude_limit", self.mechanical.amplitude_limit)?;
+        let f = |sub: &str| format!("{}.{sub}", self.name);
+        check_finite_pos(f("thermal.r_coil_k_per_w"), self.thermal.r_coil_k_per_w)?;
+        check_finite_pos(f("thermal.tau_coil_s"), self.thermal.tau_coil_s)?;
+        check_finite_pos(f("thermal.r_magnet_k_per_w"), self.thermal.r_magnet_k_per_w)?;
+        check_finite_pos(f("thermal.tau_magnet_s"), self.thermal.tau_magnet_s)?;
+        check_finite_pos(f("thermal.alpha_20c"), self.thermal.alpha_20c)?;
+        check_finite_pos(f("mechanical.rdc_ohms"), self.mechanical.rdc_ohms)?;
+        check_finite_pos(f("mechanical.bl_tm"), self.mechanical.bl_tm)?;
+        check_finite_pos(f("mechanical.mms_kg"), self.mechanical.mms_kg)?;
+        check_finite_pos(f("mechanical.rms_kg_per_s"), self.mechanical.rms_kg_per_s)?;
+        check_finite_pos(f("mechanical.kms_n_per_m"), self.mechanical.kms_n_per_m)?;
+        check_finite_pos(f("mechanical.x_max_m"), self.mechanical.x_max_m)?;
+        check_finite_pos(f("mechanical.amplitude_limit"), self.mechanical.amplitude_limit)?;
         if self.mechanical.amplitude_limit > 1.0 {
-            return Err(ConfigError::InvalidParam {
-                field: format!("{}.mechanical.amplitude_limit", self.name),
-                detail: format!("must be <= 1.0, got {}", self.mechanical.amplitude_limit),
-            });
+            return Err(invalid_param(
+                f("mechanical.amplitude_limit"),
+                format!("must be <= 1.0, got {}", self.mechanical.amplitude_limit),
+            ));
         }
         if !self.mechanical.control_sample_peak {
-            return Err(ConfigError::InvalidParam {
-                field: format!("{}.mechanical.control_sample_peak", self.name),
-                detail: "sample peak protection must be enabled".to_string(),
-            });
+            return Err(invalid_param(
+                f("mechanical.control_sample_peak"),
+                "sample peak protection must be enabled",
+            ));
         }
-        if !self.mechanical.velocity_limit_m_s.is_finite()
-            || self.mechanical.velocity_limit_m_s < 0.0
-            || (self.mechanical.control_velocity && self.mechanical.velocity_limit_m_s <= 0.0)
-        {
-            return Err(ConfigError::InvalidParam {
-                field: format!("{}.mechanical.velocity_limit_m_s", self.name),
-                detail: format!(
-                    "must be finite >= 0 (and > 0 when control_velocity=true), got {}",
+        check_finite_nonneg(
+            f("mechanical.velocity_limit_m_s"),
+            self.mechanical.velocity_limit_m_s,
+        )?;
+        if self.mechanical.control_velocity && self.mechanical.velocity_limit_m_s <= 0.0 {
+            return Err(invalid_param(
+                f("mechanical.velocity_limit_m_s"),
+                format!(
+                    "must be > 0 when control_velocity=true, got {}",
                     self.mechanical.velocity_limit_m_s
                 ),
-            });
+            ));
         }
         if let Some(mask) = &self.mechanical.velocity_masking {
-            if mask
+            let valid = mask
                 .velocity_limits_m_s
                 .iter()
-                .any(|v| !v.is_finite() || *v <= 0.0)
-                || mask.mask_energy_db.iter().any(|e| !e.is_finite())
-                || !(mask.mask_energy_db[0] <= mask.mask_energy_db[1]
-                    && mask.mask_energy_db[1] <= mask.mask_energy_db[2]
-                    && mask.mask_energy_db[2] <= mask.mask_energy_db[3])
-                || !mask.mask_band_hz[0].is_finite()
-                || !mask.mask_band_hz[1].is_finite()
-                || mask.mask_band_hz[0] <= 0.0
-                || mask.mask_band_hz[1] <= mask.mask_band_hz[0]
-                || !mask.mask_attack_s.is_finite()
-                || mask.mask_attack_s <= 0.0
-                || !mask.mask_release_s.is_finite()
-                || mask.mask_release_s <= 0.0
-                || !mask.spl_offset_db.is_finite()
-            {
-                return Err(ConfigError::InvalidParam {
-                    field: format!("{}.mechanical.velocity_masking", self.name),
-                    detail: "invalid velocity_masking parameters".to_string(),
-                });
+                .all(|v| v.is_finite() && *v > 0.0)
+                && mask.mask_energy_db.iter().all(|e| e.is_finite())
+                && mask.mask_energy_db.windows(2).all(|w| w[0] <= w[1])
+                && mask.mask_band_hz[0].is_finite()
+                && mask.mask_band_hz[1].is_finite()
+                && mask.mask_band_hz[0] > 0.0
+                && mask.mask_band_hz[1] > mask.mask_band_hz[0]
+                && mask.mask_attack_s.is_finite()
+                && mask.mask_attack_s > 0.0
+                && mask.mask_release_s.is_finite()
+                && mask.mask_release_s > 0.0
+                && mask.spl_offset_db.is_finite();
+            if !valid {
+                return Err(invalid_param(
+                    f("mechanical.velocity_masking"),
+                    "invalid velocity_masking parameters",
+                ));
             }
         }
-        check_pos("amp.volts_full_scale", self.amp.volts_full_scale)?;
-        check_pos("amp.r_min_ohms", self.amp.r_min_ohms)?;
+        check_finite_pos(f("amp.volts_full_scale"), self.amp.volts_full_scale)?;
+        check_finite_pos(f("amp.r_min_ohms"), self.amp.r_min_ohms)?;
 
-        if !self.thermal.ambient_c.is_finite()
-            || !self.thermal.soft_limit_c.is_finite()
-            || !self.thermal.hard_limit_c.is_finite()
-            || self.thermal.ambient_c < 0.0
-            || self.thermal.ambient_c > 85.0
-            || self.thermal.hard_limit_c > 180.0
-            || self.thermal.soft_limit_c <= self.thermal.ambient_c
+        check_finite_range(f("thermal.ambient_c"), self.thermal.ambient_c, 0.0, 85.0)?;
+        check_finite(f("thermal.soft_limit_c"), self.thermal.soft_limit_c)?;
+        check_finite_range(f("thermal.hard_limit_c"), self.thermal.hard_limit_c, 0.0, 180.0)?;
+        if self.thermal.soft_limit_c <= self.thermal.ambient_c
             || self.thermal.hard_limit_c <= self.thermal.soft_limit_c
         {
-            return Err(ConfigError::InvalidParam {
-                field: format!("{}.thermal.limits", self.name),
-                detail: format!(
-                    "must be finite and satisfy ambient ({}) < soft ({}) < hard ({})",
+            return Err(invalid_param(
+                f("thermal.limits"),
+                format!(
+                    "must satisfy ambient ({}) < soft ({}) < hard ({})",
                     self.thermal.ambient_c, self.thermal.soft_limit_c, self.thermal.hard_limit_c
                 ),
-            });
+            ));
         }
-        if !self.thermal.parasitic_r_ohms.is_finite() || self.thermal.parasitic_r_ohms < 0.0 {
-            return Err(ConfigError::InvalidParam {
-                field: format!("{}.thermal.parasitic_r_ohms", self.name),
-                detail: format!("must be finite and >= 0, got {}", self.thermal.parasitic_r_ohms),
-            });
-        }
+        check_finite_nonneg(f("thermal.parasitic_r_ohms"), self.thermal.parasitic_r_ohms)?;
         let cb = &self.calibration_bounds;
-        check_pos("calibration_bounds.default_r_ref_ohms", cb.default_r_ref_ohms)?;
-        check_pos("calibration_bounds.r_min_ohms", cb.r_min_ohms)?;
-        check_pos("calibration_bounds.r_max_ohms", cb.r_max_ohms)?;
-        if cb.r_min_ohms > cb.r_max_ohms
-            || !cb.t_min_c.is_finite()
-            || !cb.t_max_c.is_finite()
-            || cb.t_min_c > cb.t_max_c
-            || !cb.default_t_ref_c.is_finite()
-            || !cb.uncalibrated_margin_c.is_finite()
-            || cb.uncalibrated_margin_c < 0.0
-        {
-            return Err(ConfigError::InvalidParam {
-                field: format!("{}.calibration_bounds", self.name),
-                detail: "invalid or non-finite calibration bounds".to_string(),
-            });
+        check_finite_pos(f("calibration_bounds.default_r_ref_ohms"), cb.default_r_ref_ohms)?;
+        check_finite_pos(f("calibration_bounds.r_min_ohms"), cb.r_min_ohms)?;
+        check_finite_pos(f("calibration_bounds.r_max_ohms"), cb.r_max_ohms)?;
+        check_finite(f("calibration_bounds.t_min_c"), cb.t_min_c)?;
+        check_finite(f("calibration_bounds.t_max_c"), cb.t_max_c)?;
+        check_finite(f("calibration_bounds.default_t_ref_c"), cb.default_t_ref_c)?;
+        check_finite_nonneg(
+            f("calibration_bounds.uncalibrated_margin_c"),
+            cb.uncalibrated_margin_c,
+        )?;
+        if cb.r_min_ohms > cb.r_max_ohms || cb.t_min_c > cb.t_max_c {
+            return Err(invalid_param(
+                f("calibration_bounds"),
+                "r_min_ohms <= r_max_ohms and t_min_c <= t_max_c required",
+            ));
         }
         Ok(())
     }
@@ -1204,12 +1312,6 @@ impl DriverSafetySpec {
             .min(hard - 1.0);
         (soft, hard)
     }
-}
-
-/// Returns true if a driver name explicitly identifies a tweeter.
-pub fn is_tweeter_name(name: &str) -> bool {
-    let lc = name.to_ascii_lowercase();
-    lc.starts_with("t_") || lc == "lt" || lc == "rt" || lc.contains("tweeter")
 }
 
 fn validate_biquad_poles(field: &str, a: [f64; 3]) -> Result<(), ConfigError> {
@@ -1301,203 +1403,147 @@ impl DeviceConfig {
             return Err(ConfigError::UnsupportedSchema(self.schema_version));
         }
         if self.sample_rate_hz == 0 {
-            return Err(ConfigError::InvalidParam {
-                field: "sample_rate_hz".to_string(),
-                detail: "must be > 0".to_string(),
-            });
+            return Err(invalid_param("sample_rate_hz", "must be > 0"));
         }
-        if self.input_channels == 0
-            || self.input_channels > 32
-            || self.output_channels == 0
-            || self.output_channels > 32
-        {
-            return Err(ConfigError::InvalidParam {
-                field: "channels".to_string(),
-                detail: format!(
-                    "input_channels and output_channels must be in 1..=32 (got {}/{})",
-                    self.input_channels, self.output_channels
-                ),
-            });
-        }
-        if self.safety.lookahead_samples == 0 || self.safety.lookahead_samples > 1024 {
-            return Err(ConfigError::InvalidParam {
-                field: "safety.lookahead_samples".to_string(),
-                detail: format!(
-                    "must be in 1..=1024, got {}",
-                    self.safety.lookahead_samples
-                ),
-            });
-        }
-        if !self.safety.fast_attack_ms.is_finite()
-            || self.safety.fast_attack_ms < 0.0
-            || self.safety.fast_attack_ms > 5.0
-            || !self.safety.fast_release_ms.is_finite()
-            || self.safety.fast_release_ms < 0.0
-            || !self.safety.thermal_release_ms.is_finite()
-            || self.safety.thermal_release_ms < 0.0
-        {
-            return Err(ConfigError::InvalidParam {
-                field: "safety.ballistics".to_string(),
-                detail: "fast_attack_ms must be in 0..=5 ms and release times finite >= 0"
-                    .to_string(),
-            });
-        }
+        check_usize_range("input_channels", self.input_channels, 1, 32)?;
+        check_usize_range("output_channels", self.output_channels, 1, 32)?;
+        check_usize_range(
+            "safety.lookahead_samples",
+            self.safety.lookahead_samples,
+            1,
+            1024,
+        )?;
+        check_finite_range(
+            "safety.fast_attack_ms",
+            self.safety.fast_attack_ms,
+            0.0,
+            5.0,
+        )?;
+        check_finite_nonneg("safety.fast_release_ms", self.safety.fast_release_ms)?;
+        check_finite_nonneg("safety.thermal_release_ms", self.safety.thermal_release_ms)?;
+
         if let Some(pr) = &self.safety.power_rail {
-            if !pr.max_attenuation_db.is_finite() || pr.max_attenuation_db < 0.0 {
-                return Err(ConfigError::InvalidParam {
-                    field: "safety.power_rail.max_attenuation_db".to_string(),
-                    detail: "must be finite and >= 0".to_string(),
-                });
-            }
+            check_finite_nonneg(
+                "safety.power_rail.max_attenuation_db",
+                pr.max_attenuation_db,
+            )?;
             for k in 0..4 {
-                if !pr.time_scales_s[k].is_finite()
-                    || pr.time_scales_s[k] <= 0.0
-                    || !pr.hard_limits_w[k].is_finite()
-                    || pr.hard_limits_w[k] <= 0.0
-                {
-                    return Err(ConfigError::InvalidParam {
-                        field: format!("safety.power_rail[{k}]"),
-                        detail: "time_scales_s and hard_limits_w must be finite and > 0".to_string(),
-                    });
-                }
+                check_finite_pos(format!("safety.power_rail[{k}].time_scales_s"), pr.time_scales_s[k])?;
+                check_finite_pos(format!("safety.power_rail[{k}].hard_limits_w"), pr.hard_limits_w[k])?;
             }
-        }
-        for (idx, rc) in self.dsp.resonance_comp.iter().enumerate() {
-            validate_biquad_poles(&format!("dsp.resonance_comp[{idx}].a"), rc.a)?;
         }
         if self.dsp.stages.is_empty() {
-            return Err(ConfigError::InvalidParam {
-                field: "dsp.stages".to_string(),
-                detail: "must not be empty (refusing full-band passthrough)".to_string(),
-            });
+            return Err(invalid_param(
+                "dsp.stages",
+                "must not be empty (refusing full-band passthrough)",
+            ));
         }
-        {
-            let mut cur_ch = self.input_channels;
-            for (idx, st) in self.dsp.stages.iter().enumerate() {
-                match st {
-                    DspStageConfig::Route(r) => {
-                        if r.outputs.is_empty() || r.outputs.len() > 32 {
-                            return Err(ConfigError::InvalidParam {
-                                field: format!("dsp.stages[{idx}].outputs"),
-                                detail: format!("must have 1..=32 outputs, got {}", r.outputs.len()),
-                            });
-                        }
-                        for (oc, taps) in r.outputs.iter().enumerate() {
-                            for tap in taps {
-                                if tap.src >= cur_ch || !tap.gain.is_finite() {
-                                    return Err(ConfigError::InvalidParam {
-                                        field: format!("dsp.stages[{idx}].outputs[{oc}]"),
-                                        detail: format!(
-                                            "invalid tap src={} (cur_ch={}) gain={}",
-                                            tap.src, cur_ch, tap.gain
-                                        ),
-                                    });
-                                }
-                            }
-                        }
-                        cur_ch = r.outputs.len();
-                    }
-                    DspStageConfig::Matrix(m) => {
-                        if m.matrix.is_empty() || m.matrix.len() > 32 {
-                            return Err(ConfigError::InvalidParam {
-                                field: format!("dsp.stages[{idx}].matrix"),
-                                detail: format!("must have 1..=32 rows, got {}", m.matrix.len()),
-                            });
-                        }
-                        for (r_idx, row) in m.matrix.iter().enumerate() {
-                            if row.len() != cur_ch || row.iter().any(|v| !v.is_finite()) {
-                                return Err(ConfigError::InvalidParam {
-                                    field: format!("dsp.stages[{idx}].matrix[{r_idx}]"),
-                                    detail: format!(
-                                        "row length {} does not match cur_ch {} or has non-finite value",
-                                        row.len(),
-                                        cur_ch
+        let mut cur_ch = self.input_channels;
+        for (idx, st) in self.dsp.stages.iter().enumerate() {
+            match st {
+                DspStageConfig::Route(r) => {
+                    check_usize_range(format!("dsp.stages[{idx}].outputs"), r.outputs.len(), 1, 32)?;
+                    for (oc, taps) in r.outputs.iter().enumerate() {
+                        for tap in taps {
+                            if tap.src >= cur_ch || !tap.gain.is_finite() {
+                                return Err(invalid_param(
+                                    format!("dsp.stages[{idx}].outputs[{oc}]"),
+                                    format!(
+                                        "invalid tap src={} (cur_ch={}) gain={}",
+                                        tap.src, cur_ch, tap.gain
                                     ),
-                                });
+                                ));
                             }
                         }
-                        cur_ch = m.matrix.len();
                     }
-                    DspStageConfig::Xtc(_) if cur_ch != 2 => {
-                        return Err(ConfigError::InvalidParam {
-                            field: format!("dsp.stages[{idx}]"),
-                            detail: format!("Xtc requires 2 channels, got {cur_ch}"),
-                        });
-                    }
-                    DspStageConfig::VarEq(v) => {
-                        if v.banks.is_empty() || !v.pre_gain_db.is_finite() {
-                            return Err(ConfigError::InvalidParam {
-                                field: format!("dsp.stages[{idx}]"),
-                                detail: "VarEq requires non-empty banks and finite pre_gain_db"
-                                    .to_string(),
-                            });
-                        }
-                    }
-                    DspStageConfig::Gain(g) if !g.gain_db.is_finite() => {
-                        return Err(ConfigError::InvalidParam {
-                            field: format!("dsp.stages[{idx}].gain_db"),
-                            detail: "must be finite".to_string(),
-                        });
-                    }
-                    DspStageConfig::LsmResonators { configs } => {
-                        for (r_idx, rc) in configs.iter().enumerate() {
-                            validate_biquad_poles(
-                                &format!("dsp.stages[{idx}].configs[{r_idx}].a"),
-                                rc.a,
-                            )?;
-                        }
-                    }
-                    _ => {}
+                    cur_ch = r.outputs.len();
                 }
+                DspStageConfig::Matrix(m) => {
+                    check_usize_range(format!("dsp.stages[{idx}].matrix"), m.matrix.len(), 1, 32)?;
+                    for (r_idx, row) in m.matrix.iter().enumerate() {
+                        if row.len() != cur_ch || row.iter().any(|v| !v.is_finite()) {
+                            return Err(invalid_param(
+                                format!("dsp.stages[{idx}].matrix[{r_idx}]"),
+                                format!(
+                                    "row length {} does not match cur_ch {} or has non-finite value",
+                                    row.len(),
+                                    cur_ch
+                                ),
+                            ));
+                        }
+                    }
+                    cur_ch = m.matrix.len();
+                }
+                DspStageConfig::Xtc(_) if cur_ch != 2 => {
+                    return Err(invalid_param(
+                        format!("dsp.stages[{idx}]"),
+                        format!("Xtc requires 2 channels, got {cur_ch}"),
+                    ));
+                }
+                DspStageConfig::VarEq(v) => {
+                    if v.banks.is_empty() || !v.pre_gain_db.is_finite() {
+                        return Err(invalid_param(
+                            format!("dsp.stages[{idx}]"),
+                            "VarEq requires non-empty banks and finite pre_gain_db",
+                        ));
+                    }
+                }
+                DspStageConfig::Gain(g) => {
+                    check_finite(format!("dsp.stages[{idx}].gain_db"), g.gain_db)?;
+                }
+                DspStageConfig::LsmResonators { configs } => {
+                    for (r_idx, rc) in configs.iter().enumerate() {
+                        validate_biquad_poles(
+                            &format!("dsp.stages[{idx}].configs[{r_idx}].a"),
+                            rc.a,
+                        )?;
+                    }
+                }
+                _ => {}
             }
-            if cur_ch != self.output_channels {
-                return Err(ConfigError::InvalidParam {
-                    field: "dsp.stages".to_string(),
-                    detail: format!(
-                        "final stage channel count {cur_ch} does not match output_channels {}",
-                        self.output_channels
-                    ),
-                });
-            }
+        }
+        if cur_ch != self.output_channels {
+            return Err(invalid_param(
+                "dsp.stages",
+                format!(
+                    "final stage channel count {cur_ch} does not match output_channels {}",
+                    self.output_channels
+                ),
+            ));
         }
         if self.safety.drivers.len() != self.output_channels {
-            return Err(ConfigError::InvalidParam {
-                field: "safety.drivers".to_string(),
-                detail: format!(
+            return Err(invalid_param(
+                "safety.drivers",
+                format!(
                     "expected {} drivers matching output_channels, got {}",
                     self.output_channels,
                     self.safety.drivers.len()
                 ),
-            });
+            ));
         }
         let hpf200 = self.dsp_hpf_channel_mask(200.0);
         let mut seen_names = std::collections::HashSet::with_capacity(self.safety.drivers.len());
         for (idx, d) in self.safety.drivers.iter().enumerate() {
             if !seen_names.insert(d.name.as_str()) {
-                return Err(ConfigError::InvalidParam {
-                    field: "safety.drivers".to_string(),
-                    detail: format!("duplicate driver name '{}'", d.name),
-                });
+                return Err(invalid_param(
+                    "safety.drivers",
+                    format!("duplicate driver name '{}'", d.name),
+                ));
             }
             d.validate()?;
-            if is_tweeter_name(&d.name) && !hpf200.get(idx).copied().unwrap_or(false) {
-                return Err(ConfigError::InvalidParam {
-                    field: format!("{}.dsp.hpf", d.name),
-                    detail: format!(
+            if d.role() == DriverRole::Tweeter && !hpf200.get(idx).copied().unwrap_or(false) {
+                return Err(invalid_param(
+                    format!("{}.dsp.hpf", d.name),
+                    format!(
                         "tweeter channel {idx} lacks an active >=200 Hz high-pass filter in dsp.stages"
                     ),
-                });
+                ));
             }
-            if !d.thermal.headroom_c.is_finite()
-                || d.thermal.headroom_c < 0.0
-                || !d.thermal.slow_release_s.is_finite()
-                || d.thermal.slow_release_s <= 0.0
-            {
-                return Err(ConfigError::InvalidParam {
-                    field: format!("{}.thermal.dynamics", d.name),
-                    detail: "headroom_c must be >= 0 and slow_release_s > 0".to_string(),
-                });
-            }
+            check_finite_nonneg(format!("{}.thermal.headroom_c", d.name), d.thermal.headroom_c)?;
+            check_finite_pos(
+                format!("{}.thermal.slow_release_s", d.name),
+                d.thermal.slow_release_s,
+            )?;
         }
         Ok(())
     }
