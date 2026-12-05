@@ -203,6 +203,8 @@ pub struct UnixAudioServer {
     poll_timeout_ms: i32,
     idle_poll_timeout_ms: i32,
     consecutive_timeouts: u32,
+    armed: bool,
+    stream_paused: bool,
     raw_buf: Vec<u8>,
 }
 
@@ -241,6 +243,8 @@ impl UnixAudioServer {
             poll_timeout_ms: 12,
             idle_poll_timeout_ms: 500,
             consecutive_timeouts: 0,
+            armed: false,
+            stream_paused: false,
             raw_buf: vec![0u8; MAX_IPC_FRAMES * 2 * 4],
         })
     }
@@ -278,6 +282,10 @@ impl Drop for UnixAudioServer {
 }
 
 impl AudioInputSource for UnixAudioServer {
+    fn set_armed(&mut self, armed: bool) {
+        self.armed = armed;
+    }
+
     fn read_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<bool, RuntimeError> {
         self.try_accept();
         let frames = left.len().min(right.len());
@@ -286,15 +294,24 @@ impl AudioInputSource for UnixAudioServer {
             left[..frames].fill(0.0);
             right[..frames].fill(0.0);
             self.client_muted.store(true, Ordering::Relaxed);
+            self.stream_paused = false;
             self.consecutive_timeouts = 0;
             // Block cleanly on listener readability (instant wake on connect, <= 2 Hz idle wake).
             let _ = poll_readable(self.listener.as_raw_fd(), self.idle_poll_timeout_ms);
             return Ok(true);
         };
 
-        // Back off poll timeout once client is idle so E-cores stay in CPU PD; poll() still
-        // wakes immediately on the first incoming audio packet (<50 us).
-        let wait_ms = if self.consecutive_timeouts >= 40 {
+        // While armed, keep IPC wait below 1 hardware period (5.33 ms) — and 0 ms when
+        // PipeWire explicitly paused — so `output.write_planar()` paces at exact 48 kHz
+        // cadence without XRUNs or watchdog expiry during short pauses/seeks. Once
+        // disarmed/idle, back off to 250 ms so E-cores enter CPU PD cleanly.
+        let wait_ms = if self.armed {
+            if self.stream_paused {
+                0
+            } else {
+                4
+            }
+        } else if self.consecutive_timeouts >= 40 {
             250
         } else {
             self.poll_timeout_ms
@@ -311,6 +328,7 @@ impl AudioInputSource for UnixAudioServer {
                 debug!(error = %e, "PipeWire audio client disconnected");
                 self.client = None;
                 self.consecutive_timeouts = 0;
+                self.stream_paused = false;
                 self.client_muted.store(true, Ordering::Relaxed);
                 left[..frames].fill(0.0);
                 right[..frames].fill(0.0);
@@ -326,6 +344,7 @@ impl AudioInputSource for UnixAudioServer {
             Err(e) => {
                 warn!(error = %e, "dropping audio client after invalid packet header");
                 self.client = None;
+                self.stream_paused = false;
                 self.client_muted.store(true, Ordering::Relaxed);
                 left[..frames].fill(0.0);
                 right[..frames].fill(0.0);
@@ -343,6 +362,7 @@ impl AudioInputSource for UnixAudioServer {
                 Ok(false) | Err(_) => {
                     warn!("audio client timed out mid-packet; disconnecting");
                     self.client = None;
+                    self.stream_paused = false;
                     self.client_muted.store(true, Ordering::Relaxed);
                     left[..frames].fill(0.0);
                     right[..frames].fill(0.0);
@@ -360,10 +380,15 @@ impl AudioInputSource for UnixAudioServer {
 
         self.mvsc_bits
             .store((hdr.mvsc as f64).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-        let muted = (hdr.flags & FLAG_MUTED) != 0 || (hdr.flags & FLAG_ACTIVE) == 0;
-        self.client_muted.store(muted, Ordering::Relaxed);
+        // Only desktop mute (`FLAG_MUTED`) triggers immediate hardware mute; a PipeWire
+        // pause (`!FLAG_ACTIVE`, e.g. video seek or brief track gap) feeds digital silence
+        // through the normal `idle_mute_ms` hold window so the amps do not power-cycle.
+        let explicitly_muted = (hdr.flags & FLAG_MUTED) != 0;
+        let active = (hdr.flags & FLAG_ACTIVE) != 0;
+        self.client_muted.store(explicitly_muted, Ordering::Relaxed);
+        self.stream_paused = !active;
 
-        if muted {
+        if explicitly_muted || !active {
             left[..frames].fill(0.0);
             right[..frames].fill(0.0);
             return Ok(true);

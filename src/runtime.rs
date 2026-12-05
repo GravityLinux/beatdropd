@@ -41,7 +41,15 @@ pub const DEFAULT_PERIOD_FRAMES: usize = 256;
 /// Default ring buffer periods (3 x 256 = 768 frames = 16.0 ms, inside 8..20 ms kernel bound).
 pub const DEFAULT_RING_PERIODS: usize = 3;
 /// Default silence duration before auto-muting hardware amplifiers (ms).
-pub const DEFAULT_IDLE_MUTE_MS: u64 = 500;
+/// Kept at 3 s so short pauses, video seeks, and track switches do not
+/// power-cycle the speaker amplifiers.
+pub const DEFAULT_IDLE_MUTE_MS: u64 = 3000;
+/// Silent pre-roll periods written immediately after `output.prepare()` so the
+/// ALSA ring reaches `start_threshold` and TDM clocks lock on pure zeros before
+/// live audio starts.
+pub const ARM_SETTLE_PERIODS: usize = DEFAULT_RING_PERIODS;
+/// Duration of the raised-cosine fade-in ramp applied after arming amplifiers (ms).
+const FADE_IN_MS: f64 = 10.0;
 /// Minimum cooldown after hardware-mute before re-arming amplifiers (rate-limits mute/unmute spam).
 const MUTE_REARM_COOLDOWN: Duration = Duration::from_millis(100);
 /// Silence peak threshold (-100 dBFS) for idle auto-mute.
@@ -116,6 +124,8 @@ pub enum RuntimeError {
 pub trait AudioInputSource: Send {
     /// Fill `left` and `right` (`len == period_frames`). Return `Ok(false)` on clean EOF.
     fn read_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<bool, RuntimeError>;
+    /// Notify the input source when the hardware output PCM is actively armed/running.
+    fn set_armed(&mut self, _armed: bool) {}
 }
 
 /// Abstract multi-channel protected speaker output sink (Linux ALSA PCM or test sink).
@@ -290,12 +300,15 @@ where
 
     let mut in_l = vec![0.0_f32; period];
     let mut in_r = vec![0.0_f32; period];
+    let zero_period = vec![0.0_f32; period];
     let mut out_planar: Vec<Vec<f32>> = (0..n_out).map(|_| vec![0.0_f32; period]).collect();
     let mut vi_v: Vec<Vec<f32>> = (0..n_out).map(|_| vec![0.0_f32; period]).collect();
     let mut vi_i: Vec<Vec<f32>> = (0..n_out).map(|_| vec![0.0_f32; period]).collect();
 
     let mut armed = false;
     let mut mixer_initialized = false;
+    let fade_in_len = (((sample_rate as f64) * FADE_IN_MS) / 1000.0).round() as usize;
+    let mut fade_in_pos: usize = fade_in_len;
     let wants_sense = sense.is_some();
     let gain_targets = DriverGainTarget::from_config(cfg);
     let mut silent_periods: u64 = 0;
@@ -365,12 +378,36 @@ where
         // strictly by CLOCK_MONOTONIC elapsed time (never faster than real time even under IPC floods).
         if explicitly_muted || silent_periods >= idle_periods_limit || in_rearm_cooldown {
             if armed {
+                if explicitly_muted {
+                    // Ramp down smoothly over 1 period + 1 silent tail before dropping PCM so
+                    // hitting desktop mute mid-waveform does not click/pop.
+                    let mut out_slices: Vec<&mut [f32]> =
+                        out_planar.iter_mut().map(|v| v.as_mut_slice()).collect();
+                    pipeline.process_block(&zero_period, &zero_period, &mut out_slices, mvsc, None);
+                    for ch in &mut out_planar {
+                        for (i, sample) in ch.iter_mut().enumerate() {
+                            let gain = 0.5
+                                * (1.0
+                                    + (std::f64::consts::PI * (i as f64) / (period as f64))
+                                        .cos()) as f32;
+                            *sample *= gain;
+                        }
+                    }
+                    let fade_slices: Vec<&[f32]> =
+                        out_planar.iter().map(|v| v.as_slice()).collect();
+                    let _ = output.write_planar(&fade_slices);
+                    let zero_slices: Vec<&[f32]> =
+                        (0..n_out).map(|_| zero_period.as_slice()).collect();
+                    let _ = output.write_planar(&zero_slices);
+                }
                 if let Some(src) = sense.as_deref_mut() {
                     src.drop_stream();
                 }
                 let _ = output.drop_stream();
                 let _ = lease.mute();
                 armed = false;
+                input.set_armed(false);
+                fade_in_pos = fade_in_len;
                 last_mute_at = Some(Instant::now());
                 last_muted_tick = Instant::now();
                 next_idle_deadline = last_muted_tick + period_dur;
@@ -449,7 +486,27 @@ where
                 if let Some(src) = sense.as_deref_mut() {
                     src.ensure_started();
                 }
+                // Pre-fill the playback ring with silence so TRIGGER_START locks TDM clocks
+                // and settles the amplifier output stages on pure zeros before audio starts.
+                let zero_slices: Vec<&[f32]> =
+                    (0..n_out).map(|_| zero_period.as_slice()).collect();
+                for _ in 0..ARM_SETTLE_PERIODS {
+                    if let Err(e) = output.write_planar(&zero_slices) {
+                        if let Some(src) = sense.as_deref_mut() {
+                            src.drop_stream();
+                        }
+                        let _ = output.drop_stream();
+                        let _ = lease.mute();
+                        loop_result = Err(e);
+                        break;
+                    }
+                }
+                if loop_result.is_err() {
+                    break;
+                }
                 armed = true;
+                input.set_armed(true);
+                fade_in_pos = 0;
                 last_persist = Instant::now();
                 last_hw_check = Instant::now();
                 info!("audio active; armed 50 ms hard-IRQ watchdog and unmuted speakers");
@@ -502,6 +559,22 @@ where
                 }
             }
 
+            if fade_in_pos < fade_in_len && fade_in_len > 0 {
+                for ch in &mut out_planar {
+                    for (i, sample) in ch.iter_mut().enumerate() {
+                        let k = fade_in_pos + i;
+                        if k < fade_in_len {
+                            let gain = 0.5
+                                * (1.0
+                                    - (std::f64::consts::PI * (k as f64) / (fade_in_len as f64))
+                                        .cos()) as f32;
+                            *sample *= gain;
+                        }
+                    }
+                }
+                fade_in_pos = (fade_in_pos + period).min(fade_in_len);
+            }
+
             let ro_slices: Vec<&[f32]> = out_planar.iter().map(|v| v.as_slice()).collect();
             match output.write_planar(&ro_slices) {
                 Ok(()) => {}
@@ -513,6 +586,8 @@ where
                     let _ = output.drop_stream();
                     let _ = lease.mute();
                     armed = false;
+                    input.set_armed(false);
+                    fade_in_pos = fade_in_len;
                     last_mute_at = Some(Instant::now());
                     if let Err(fe) = check_fatal_faults(lease) {
                         loop_result = Err(fe);
@@ -538,6 +613,8 @@ where
                 let _ = output.drop_stream();
                 let _ = lease.mute();
                 armed = false;
+                input.set_armed(false);
+                fade_in_pos = fade_in_len;
                 last_mute_at = Some(Instant::now());
                 if let Err(fe) = check_fatal_faults(lease) {
                     loop_result = Err(fe);

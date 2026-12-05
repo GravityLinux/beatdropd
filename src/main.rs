@@ -2073,12 +2073,13 @@ mod tests {
 
         // Must have armed twice (initial + wake after idle mute), renewed 29 periods
         // (10 active + 14 silence-tail periods before the 15-period idle cutoff + 5 wake),
+        // written 29 active periods + ARM_SETTLE_PERIODS silent pre-roll periods per arm,
         // and ended hardware-muted!
         assert_eq!(lease.unmute_count, 2);
         assert_eq!(lease.renew_count, 29);
         assert!(lease.is_effectively_muted());
         assert_eq!(sink.prepares, 2);
-        assert_eq!(sink.writes, 29);
+        assert_eq!(sink.writes, 29 + 2 * ARM_SETTLE_PERIODS);
         assert!(state_path.exists());
         let _ = std::fs::remove_file(&state_path);
 
@@ -2131,14 +2132,18 @@ mod tests {
                 stereo[f * 2 + 1] = f32::NAN; // verify NaN sanitization across IPC boundary!
             }
             client.send_interleaved(&stereo, 0.625, true, false).unwrap();
+            // PipeWire pause (!active, !muted): zeroes samples without triggering immediate mute.
+            client.send_interleaved(&stereo, 0.625, false, false).unwrap();
+            // Explicit desktop mute: triggers immediate hardware mute.
             client.send_interleaved(&stereo, 0.625, true, true).unwrap();
         });
 
         let mut l = vec![0.0_f32; 256];
         let mut r = vec![0.0_f32; 256];
         let mut saw_audio = false;
+        let mut saw_pause = false;
         let mut saw_mute = false;
-        for _ in 0..20 {
+        for _ in 0..30 {
             assert!(server.read_stereo(&mut l, &mut r).unwrap());
             if !saw_audio && (l[0] - 0.25).abs() < 1e-6 {
                 assert_eq!(r[0], 0.0, "NaN sample from user session must be sanitized to 0.0");
@@ -2146,7 +2151,9 @@ mod tests {
                 assert!((mvsc - 0.625).abs() < 1e-5);
                 assert!(!client_muted.load(Ordering::Relaxed));
                 saw_audio = true;
-            } else if saw_audio && client_muted.load(Ordering::Relaxed) {
+            } else if saw_audio && !saw_pause && l[0] == 0.0 && !client_muted.load(Ordering::Relaxed) {
+                saw_pause = true;
+            } else if saw_pause && client_muted.load(Ordering::Relaxed) {
                 assert_eq!(l[0], 0.0);
                 saw_mute = true;
                 break;
@@ -2154,6 +2161,7 @@ mod tests {
         }
         client_thread.join().unwrap();
         assert!(saw_audio, "server did not receive active audio frame over Unix socket");
+        assert!(saw_pause, "server did not keep client unmuted on PipeWire stream pause");
         assert!(saw_mute, "server did not observe immediate desktop mute flag");
     }
 
