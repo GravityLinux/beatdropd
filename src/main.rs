@@ -14,6 +14,8 @@ mod dsp;
 mod excursion;
 mod ipc;
 mod lease;
+#[allow(dead_code)]
+mod primitives;
 mod pw_sink;
 mod runtime;
 mod safety;
@@ -684,6 +686,7 @@ mod tests {
                             threshold_db: None,
                             attack_ms: None,
                             release_ms: None,
+                            enable_ar: None,
                             morph_points: Vec::new(),
                         },
                         ToneSlotConfig {
@@ -696,6 +699,7 @@ mod tests {
                             threshold_db: None,
                             attack_ms: None,
                             release_ms: None,
+                            enable_ar: None,
                             morph_points: Vec::new(),
                         },
                     ],
@@ -1528,6 +1532,8 @@ mod tests {
                     wet_high_hz: 200.0,
                     wet_lo_order: 4,
                     wet_hi_order: 4,
+                    wet_lo_order_f: None,
+                    wet_hi_order_f: None,
                     harmonic_gain_db: -12.0,
                     low_end_blend_db: 0.0,
                     alc_enabled: true,
@@ -1543,6 +1549,10 @@ mod tests {
                     algo_version: 3,
                     crossover_hz: vec![200.0, 1100.0, 8000.0],
                     crossover_orders: [4.0, 6.0, 4.0],
+                    overshoot_comp: true,
+                    saturation_enabled: true,
+                    saturation_flavor: 1,
+                    max_saturation_db: 0.5,
                     bands: vec![
                         CompBandConfig {
                             enabled: true,
@@ -1577,6 +1587,11 @@ mod tests {
                     max_saturation_db: 3.0,
                     input_gain_db: 0.0,
                     output_gain_db: 0.0,
+                    true_peak: true,
+                    de_esser_db: 0.0,
+                    de_esser_hz: 10_000.0,
+                    de_esser_q: 1.0,
+                    limiter_enabled: true,
                 }),
             ],
         };
@@ -1733,6 +1748,7 @@ mod tests {
                             threshold_db: Some(2500.0),
                             attack_ms: None,
                             release_ms: None,
+                            enable_ar: None,
                             morph_points: vec![],
                         },
                         ToneSlotConfig {
@@ -1745,6 +1761,7 @@ mod tests {
                             threshold_db: None,
                             attack_ms: None,
                             release_ms: None,
+                            enable_ar: None,
                             morph_points: vec![
                                 VolumeMorphPoint { mvsc: 0.0, gain_db: -2.0, freq_hz: 1000.0 },
                                 VolumeMorphPoint { mvsc: -20.0, gain_db: 4.0, freq_hz: 1000.0 },
@@ -1760,6 +1777,7 @@ mod tests {
                             threshold_db: None,
                             attack_ms: None,
                             release_ms: None,
+                            enable_ar: None,
                             morph_points: vec![],
                         },
                         ToneSlotConfig {
@@ -1772,6 +1790,7 @@ mod tests {
                             threshold_db: None,
                             attack_ms: None,
                             release_ms: None,
+                            enable_ar: None,
                             morph_points: vec![],
                         },
                     ],
@@ -1856,6 +1875,10 @@ mod tests {
                     algo_version,
                     crossover_hz: vec![200.0, 1100.0, 8000.0],
                     crossover_orders: [4.0, 4.0, 4.0],
+                    overshoot_comp: true,
+                    saturation_enabled: true,
+                    saturation_flavor: 1,
+                    max_saturation_db: 0.5,
                     bands: vec![
                         CompBandConfig {
                             enabled: true,

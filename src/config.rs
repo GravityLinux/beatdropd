@@ -829,6 +829,11 @@ pub struct VirtBassConfig {
     pub wet_lo_order: usize,
     #[serde(default = "default_vb_ord")]
     pub wet_hi_order: usize,
+    /// Optional exact fractional wet lower/upper filter orders from Apple tuning plists.
+    #[serde(default)]
+    pub wet_lo_order_f: Option<f64>,
+    #[serde(default)]
+    pub wet_hi_order_f: Option<f64>,
     pub harmonic_gain_db: f64,
     pub low_end_blend_db: f64,
     pub alc_enabled: bool,
@@ -890,6 +895,10 @@ pub struct ToneSlotConfig {
     pub attack_ms: Option<f64>,
     #[serde(default)]
     pub release_ms: Option<f64>,
+    /// Explicit per-dynamic-slot attack/release detector enable (`AUToneMeister` param `618 + 3*k`).
+    /// When `None`, defaults to `attack_ms.is_some()`.
+    #[serde(default)]
+    pub enable_ar: Option<bool>,
     #[serde(default)]
     pub morph_points: Vec<VolumeMorphPoint>,
 }
@@ -922,6 +931,17 @@ pub struct XtcConfig {
     pub h_same: Vec<f32>,
     #[serde(default)]
     pub h_cross: Vec<f32>,
+    /// Optional initial-preset 95-tap FIRs for bit-exact macOS startup crossfade parity.
+    #[serde(default)]
+    pub h_same_old: Vec<f32>,
+    #[serde(default)]
+    pub h_cross_old: Vec<f32>,
+    /// Startup crossfade duration in ms (`0.0` = steady-state only; `100.0` = macOS default).
+    #[serde(default)]
+    pub crossfade_ms: f32,
+    /// When true, also emulate macOS's post-init BypassMode second crossfade.
+    #[serde(default)]
+    pub dual_crossfade: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -980,7 +1000,21 @@ pub struct MultibandCompConfig {
     pub crossover_hz: Vec<f64>,
     #[serde(default = "default_xover_orders")]
     pub crossover_orders: [f64; 3],
+    /// Enable per-band sidechain overshoot peaking compensation (`ovs=1` on AID37).
+    #[serde(default = "default_true")]
+    pub overshoot_comp: bool,
+    /// Enable output odd-cubic saturation stage (`sat=1` on AID37).
+    #[serde(default = "default_true")]
+    pub saturation_enabled: bool,
+    #[serde(default = "default_sat_flavor")]
+    pub saturation_flavor: u32,
+    #[serde(default = "default_comp_max_sat")]
+    pub max_saturation_db: f64,
     pub bands: Vec<CompBandConfig>,
+}
+
+fn default_comp_max_sat() -> f64 {
+    0.5
 }
 
 fn default_true() -> bool {
@@ -1003,6 +1037,22 @@ pub struct ControlFreakConfig {
     pub input_gain_db: f64,
     #[serde(default)]
     pub output_gain_db: f64,
+    /// Enable 4x polyphase true-peak detection (`TP=1` on AID37).
+    #[serde(default = "default_true")]
+    pub true_peak: bool,
+    /// Pre/post saturator peaking de-esser boost/cut in dB (`12.0` on AID37 HF, `0.0` on LF).
+    #[serde(default)]
+    pub de_esser_db: f64,
+    #[serde(default = "default_de_esser_hz")]
+    pub de_esser_hz: f64,
+    #[serde(default = "default_one")]
+    pub de_esser_q: f64,
+    #[serde(default = "default_true")]
+    pub limiter_enabled: bool,
+}
+
+fn default_de_esser_hz() -> f64 {
+    10_000.0
 }
 
 fn default_sat_flavor() -> u32 {
