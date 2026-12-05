@@ -447,6 +447,13 @@ pub struct ThermalSpec {
     pub use_back_emf_power: bool,
 }
 
+fn default_mask_attack_fast_s() -> f64 {
+    0.015
+}
+fn default_mask_attack_range_db() -> f64 {
+    75.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VelocityMaskingSpec {
@@ -465,6 +472,15 @@ pub struct VelocityMaskingSpec {
     pub source_channel: usize,
     /// Acoustic sensitivity offset (dB SPL at 0 dBFS RMS in `mask_band_hz`).
     pub spl_offset_db: f64,
+    /// Fast adaptive masking attack time constant in seconds (`MaskAttackFast`, default `0.015` s).
+    #[serde(default = "default_mask_attack_fast_s")]
+    pub mask_attack_fast_s: f64,
+    /// Dynamic range (dB) over which adaptive attack interpolates from slow to fast (`MaskAttackRange`, default `75.0` dB).
+    #[serde(default = "default_mask_attack_range_db")]
+    pub mask_attack_range_db: f64,
+    /// Optional 1024-tap `TweeterResponse` IR from `aid37-aufx-flow-appl.plist`; when empty, uses flat `spl_offset_db`.
+    #[serde(default)]
+    pub tweeter_ir: Vec<f32>,
 }
 
 fn default_one() -> f64 {
@@ -1272,7 +1288,13 @@ impl DriverSafetySpec {
                 && mask.mask_attack_s > 0.0
                 && mask.mask_release_s.is_finite()
                 && mask.mask_release_s > 0.0
-                && mask.spl_offset_db.is_finite();
+                && mask.spl_offset_db.is_finite()
+                && mask.mask_attack_fast_s.is_finite()
+                && mask.mask_attack_fast_s > 0.0
+                && mask.mask_attack_range_db.is_finite()
+                && mask.mask_attack_range_db > 0.0
+                && mask.tweeter_ir.len() <= 1024
+                && mask.tweeter_ir.iter().all(|v| v.is_finite());
             if !valid {
                 return Err(invalid_param(
                     f("mechanical.velocity_masking"),

@@ -14,6 +14,7 @@ mod dsp;
 mod excursion;
 mod ipc;
 mod lease;
+mod lsm_mech;
 #[allow(dead_code)]
 mod primitives;
 mod pw_sink;
@@ -2314,6 +2315,9 @@ mod tests {
             mask_release_s: 0.1,
             source_channel: 1,
             spl_offset_db: 86.0,
+            mask_attack_fast_s: 0.015,
+            mask_attack_range_db: 75.0,
+            tweeter_ir: Vec::new(),
         });
         let mut t = sample_driver("lt", "spA1", 0, true, SenseMode::OpenLoop);
         t.link_group = None;

@@ -26,6 +26,7 @@ use crate::config::{
     ConfigError, DriverSafetySpec, PowerRailSpec, SafetyConfig, VelocityMaskingSpec,
 };
 use crate::excursion::ExcursionModel;
+use crate::lsm_mech::{LSM_TOTAL_DELAY, LsmChannelTelemetry, LsmMechEngine};
 use crate::thermal::{DriverThermalState, ThermalModel, ThermalSnapshot, ThermalTelemetry};
 
 /// Maximum supported speaker channels (enforced in `SafetyEngine::new` and `DeviceConfig::validate`).
@@ -533,6 +534,8 @@ pub struct SafetyEngine {
     power_rail: PowerRailLimiter,
     channels: Vec<DriverChannel>,
     group_min_gain: [f64; MAX_SAFETY_CHANNELS],
+    lsm_mech: Option<LsmMechEngine>,
+    g_slow_scratch: Vec<[f64; MAX_RT_SUBBLOCK]>,
 }
 
 impl SafetyEngine {
@@ -559,11 +562,21 @@ impl SafetyEngine {
             }
         };
 
-        let channels = config
+        let channels: Vec<DriverChannel> = config
             .drivers
             .iter()
             .map(|d| DriverChannel::new(d, sample_rate_hz, config.lookahead_samples))
             .collect();
+        let lsm_mech = if config.lookahead_samples == LSM_TOTAL_DELAY {
+            Some(LsmMechEngine::new(config, sample_rate_hz))
+        } else {
+            None
+        };
+        let g_slow_scratch = if lsm_mech.is_some() {
+            vec![[1.0_f64; MAX_RT_SUBBLOCK]; channels.len()]
+        } else {
+            Vec::new()
+        };
 
         Ok(Self {
             sample_rate_hz,
@@ -576,6 +589,8 @@ impl SafetyEngine {
             power_rail: PowerRailLimiter::new(config.power_rail.as_ref()),
             channels,
             group_min_gain: [1.0; MAX_SAFETY_CHANNELS],
+            lsm_mech,
+            g_slow_scratch,
         })
     }
 
@@ -652,7 +667,11 @@ impl SafetyEngine {
 
         for (c, ch) in self.channels.iter_mut().enumerate() {
             let incoming = &audio[c][offset..offset + n_frames];
-            ch.populate_emit_scratch(incoming);
+            if let Some(lsm) = &self.lsm_mech {
+                lsm.populate_emit_scratch(c, incoming, &mut ch.emit_scratch);
+            } else {
+                ch.populate_emit_scratch(incoming);
+            }
             // Only subtract coupled back-EMF power when mechanical displacement parameters
             // are active; placeholder Thiele-Small resonance must never under-count heating.
             let use_bemf = ch.control_displacement && ch.thermal.use_back_emf_power();
@@ -707,8 +726,66 @@ impl SafetyEngine {
         }
         let inv_n_frames = 1.0 / (n_frames.max(1) as f64);
 
-        // 2. Sample-by-sample lookahead multiband displacement/velocity + hard broadband
-        //    post-filter safety backup + sample-peak + synchronized thermal/power limiting.
+        // 2. Mechanical limiting + synchronized thermal/power limiting:
+        //    - When lookahead_samples == 352 (`lsm2`), run LsmMechEngine (320-tap 5-band linear-phase
+        //      FIR + water-filling + psychoacoustic masking + 352-sample delay).
+        //    - Otherwise (`spp3`/`atsp`/low-latency), keep the minimum-phase path untouched.
+        if let Some(lsm) = &mut self.lsm_mech {
+            let mut g_slow_pred_max = [0.0_f64; MAX_SAFETY_CHANNELS];
+            for i in 0..n_frames {
+                self.power_rail.gain = pwr_sample_coeff * self.power_rail.gain
+                    + (1.0 - pwr_sample_coeff) * target_pwr_gain;
+                if target_pwr_gain < self.power_rail.gain {
+                    self.power_rail.gain = self.power_rail.gain.min(target_pwr_gain);
+                }
+                let g_pwr = self.power_rail.gain;
+                let g_pwr_pred = g_pwr.max(target_pwr_gain);
+                let frac = ((i + 1) as f64) * inv_n_frames;
+
+                for (c, ch) in self.channels.iter_mut().enumerate() {
+                    let t_target = target_th_gains[c];
+                    if th_releasing[c] {
+                        ch.thermal_gain =
+                            th_release_start[c] + (th_release_end[c] - th_release_start[c]) * frac;
+                    } else {
+                        ch.thermal_gain = self.fast_attack_coeff * ch.thermal_gain
+                            + (1.0 - self.fast_attack_coeff) * t_target;
+                        if t_target < ch.thermal_gain {
+                            ch.thermal_gain = ch.thermal_gain.min(t_target);
+                        }
+                    }
+                    let g_slow = (ch.thermal_gain * g_pwr).clamp(0.0, 1.0);
+                    let g_slow_pred = (ch.thermal_gain * g_pwr_pred).clamp(0.0, 1.0);
+                    self.g_slow_scratch[c][i] = g_slow;
+                    if g_slow_pred > g_slow_pred_max[c] {
+                        g_slow_pred_max[c] = g_slow_pred;
+                    }
+                }
+            }
+
+            let mut lsm_telem = [LsmChannelTelemetry::default(); MAX_SAFETY_CHANNELS];
+            lsm.process_subblock(
+                audio,
+                offset,
+                n_frames,
+                &self.g_slow_scratch,
+                &g_slow_pred_max[..n_ch],
+                &mut lsm_telem[..n_ch],
+            );
+
+            for (c, ch) in self.channels.iter_mut().enumerate() {
+                ch.out_scratch
+                    .extend_from_slice(&audio[c][offset..offset + n_frames]);
+                let tm = lsm_telem[c];
+                ch.fast_gain = tm.fast_gain;
+                ch.vel_gain = tm.vel_gain;
+                ch.disp_gain = tm.disp_gain;
+                ch.last_peak_excursion_ratio = tm.peak_excursion_ratio;
+                ch.last_peak_velocity_ratio = tm.peak_velocity_ratio;
+            }
+        } else {
+        // Sample-by-sample lookahead multiband displacement/velocity + hard broadband
+        // post-filter safety backup + sample-peak + synchronized thermal/power limiting.
         let delay_len = self.lookahead_samples;
         let mut group_disp_min = [1.0_f64; MAX_SAFETY_CHANNELS];
         let mut group_vel_min = [1.0_f64; MAX_SAFETY_CHANNELS];
@@ -977,6 +1054,7 @@ impl SafetyEngine {
                 ch.out_scratch.push(y_safe);
             }
         }
+        }
 
         // 3. Advance thermal models & 4-timescale power rail using actual post-limiter output.
         let mut actual_total_w = 0.0_f64;
@@ -1010,12 +1088,18 @@ impl SafetyEngine {
                     ch.vel_excursion.update_closed_loop_rdc(r_live);
                     ch.la_post_excursion.update_closed_loop_rdc(r_live);
                     ch.audio_post_excursion.update_closed_loop_rdc(r_live);
+                    if let Some(lsm) = &mut self.lsm_mech {
+                        lsm.update_closed_loop_rdc(c, r_live);
+                    }
                 }
             } else {
                 ch.excursion.reset_cold_rdc();
                 ch.vel_excursion.reset_cold_rdc();
                 ch.la_post_excursion.reset_cold_rdc();
                 ch.audio_post_excursion.reset_cold_rdc();
+                if let Some(lsm) = &mut self.lsm_mech {
+                    lsm.reset_cold_rdc(c);
+                }
             }
         }
         self.power_rail.update(actual_total_w, n_ch, dt_s);
@@ -1029,12 +1113,15 @@ impl SafetyEngine {
         }
         let dt = dt_s.min(1.0);
         let n_ch = self.channels.len();
-        for ch in &mut self.channels {
+        for (c, ch) in self.channels.iter_mut().enumerate() {
             ch.thermal.update_block_with_power(dt, 0.0, None);
             ch.excursion.reset_cold_rdc();
             ch.vel_excursion.reset_cold_rdc();
             ch.la_post_excursion.reset_cold_rdc();
             ch.audio_post_excursion.reset_cold_rdc();
+            if let Some(lsm) = &mut self.lsm_mech {
+                lsm.reset_cold_rdc(c);
+            }
         }
         self.power_rail.update(0.0, n_ch, dt);
     }
@@ -1049,7 +1136,7 @@ impl SafetyEngine {
     }
 
     pub fn set_per_driver_hw_volts_full_scale(&mut self, hw_vfs: &[f64]) {
-        for (ch, &vfs) in self.channels.iter_mut().zip(hw_vfs.iter()) {
+        for (c, (ch, &vfs)) in self.channels.iter_mut().zip(hw_vfs.iter()).enumerate() {
             if !vfs.is_finite() || vfs <= 0.0 {
                 continue;
             }
@@ -1059,6 +1146,9 @@ impl SafetyEngine {
             ch.vel_excursion.set_volts_full_scale(eff);
             ch.la_post_excursion.set_volts_full_scale(eff);
             ch.audio_post_excursion.set_volts_full_scale(eff);
+            if let Some(lsm) = &mut self.lsm_mech {
+                lsm.set_volts_full_scale(c, eff);
+            }
         }
     }
 
