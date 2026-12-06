@@ -31,36 +31,12 @@ pub fn vadd(a: &[f32], b: &[f32], c: &mut [f32]) {
     }
 }
 
-/// `c[i] = -a[i]` via IEEE-754 sign-bit flip (matches `vDSP_vneg`).
-pub fn vneg(a: &[f32], c: &mut [f32]) {
-    let n = a.len().min(c.len());
-    for i in 0..n {
-        c[i] = f32::from_bits(a[i].to_bits() ^ 0x8000_0000);
-    }
-}
-
-/// `c[i] = a[i] + scalar` (matches `vDSP_vsadd`).
-pub fn vsadd(a: &[f32], scalar: f32, c: &mut [f32]) {
-    let n = a.len().min(c.len());
-    for i in 0..n {
-        c[i] = a[i] + scalar;
-    }
-}
-
 /// `c[i] = a[i] * (1.0f32 / scalar)` (matches `vDSP_vsdiv`, always reciprocal multiply).
 pub fn vsdiv(a: &[f32], scalar: f32, c: &mut [f32]) {
     let inv = 1.0f32 / scalar;
     let n = a.len().min(c.len());
     for i in 0..n {
         c[i] = a[i] * inv;
-    }
-}
-
-/// `c[i] = a[i] * b[i]` (matches `vDSP_vmul`).
-pub fn vmul(a: &[f32], b: &[f32], c: &mut [f32]) {
-    let n = a.len().min(b.len()).min(c.len());
-    for i in 0..n {
-        c[i] = a[i] * b[i];
     }
 }
 
@@ -477,19 +453,6 @@ fn vpoly_eval(a: &[f32], x: f32) -> f32 {
         acc = acc.mul_add(x, coef);
     }
     acc
-}
-
-/// Out-of-place Horner polynomial evaluation (matches `vDSP_vpoly`).
-///
-/// `a` holds `P + 1` coefficients in descending degree order (`a[0] * x^P + ... + a[P]`).
-pub fn vpoly(a: &[f32], b: &[f32], c: &mut [f32]) {
-    if a.is_empty() {
-        return;
-    }
-    let n = b.len().min(c.len());
-    for i in 0..n {
-        c[i] = vpoly_eval(a, b[i]);
-    }
 }
 
 /// In-place Horner polynomial evaluation (matches in-place `vDSP_vpoly(A, 1, X, 1, X, 1, N, P)`).

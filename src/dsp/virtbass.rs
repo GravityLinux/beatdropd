@@ -267,12 +267,6 @@ impl VbCascade {
         Self { secs }
     }
 
-    fn reset(&mut self) {
-        for s in &mut self.secs {
-            s.reset();
-        }
-    }
-
     fn process(&mut self, src: &[f32], dst: &mut [f32], scratch: &mut [f32], n: usize) {
         if n == 0 {
             return;
@@ -331,12 +325,6 @@ impl VbAlcEnv {
             a_rel: 1.0_f32 - b_rel,
             hold_thresh,
         }
-    }
-
-    fn reset(&mut self) {
-        self.s1 = 0.001_f32;
-        self.s2 = 0.001_f32;
-        self.hold = self.hold_samples;
     }
 
     #[inline(always)]
@@ -454,8 +442,8 @@ impl Stage02VirtBass {
 
         let fc_hz = cfg.crossover_hz;
         let f_hi_hz = cfg.wet_high_hz;
-        let wet_hi_order = cfg.wet_hi_order_f.unwrap_or(cfg.wet_hi_order as f64);
-        let wet_lo_order = cfg.wet_lo_order_f.unwrap_or(cfg.wet_lo_order as f64);
+        let wet_hi_order = cfg.wet_hi_order;
+        let wet_lo_order = cfg.wet_lo_order;
 
         let oh3 = ord_half(cfg.crossover_order);
         let oh5 = ord_half(wet_hi_order);
@@ -561,21 +549,6 @@ impl Stage02VirtBass {
             buf_env_in: vec![0.0_f32; INITIAL_CAP_8K],
             buf_scr8: vec![0.0_f32; INITIAL_CAP_8K],
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn reset(&mut self) {
-        if let Some(dry) = &mut self.dry_setup {
-            dry.reset_state();
-        }
-        self.lp_48k.reset();
-        self.ap_8k.reset();
-        self.wet_pre_8k.reset();
-        self.wet_post_8k.reset();
-        self.ai_48k.reset();
-        self.env_in.reset();
-        self.env_out.reset();
-        self.decim_phase = 0;
     }
 
     fn process_one_block(

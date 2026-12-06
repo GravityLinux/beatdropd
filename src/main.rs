@@ -15,7 +15,6 @@ mod excursion;
 mod ipc;
 mod lease;
 mod lsm_mech;
-#[allow(dead_code)]
 mod primitives;
 mod pw_sink;
 mod runtime;
@@ -552,6 +551,7 @@ mod tests {
                     velocity_limit_m_s: 0.0,
                     max_velocity_attenuation_db: 12.0,
                     velocity_band_hz: [350.0, 1100.0],
+                    band_centers_hz: None,
                     velocity_ignore_low_band: false,
                     velocity_ignore_high_band: false,
                     velocity_masking: None,
@@ -612,6 +612,7 @@ mod tests {
                     velocity_limit_m_s: 0.203,
                     max_velocity_attenuation_db: 12.0,
                     velocity_band_hz: [350.0, 1100.0],
+                    band_centers_hz: None,
                     velocity_ignore_low_band: false,
                     velocity_ignore_high_band: false,
                     velocity_masking: None,
@@ -1531,15 +1532,12 @@ mod tests {
                     crossover_hz: 120.0,
                     crossover_order: 6.88,
                     wet_high_hz: 200.0,
-                    wet_lo_order: 4,
-                    wet_hi_order: 4,
-                    wet_lo_order_f: None,
-                    wet_hi_order_f: None,
+                    wet_lo_order: 4.0,
+                    wet_hi_order: 4.0,
                     harmonic_gain_db: -12.0,
                     low_end_blend_db: 0.0,
                     alc_enabled: true,
                     nld_type: 3,
-                    dry_delay_samples: 2,
                     input_gain_db: 0.0,
                     output_gain_db: 0.0,
                 }),
@@ -1573,6 +1571,8 @@ mod tests {
                             up_max_boost_db: 6.0,
                             exp_threshold_db: -70.0,
                             auto_thresholds_db: vec![],
+                            saturation_enabled: None,
+                            saturation_flavor: None,
                         };
                         4
                     ],
@@ -1899,6 +1899,8 @@ mod tests {
                             up_max_boost_db,
                             exp_threshold_db: -80.0,
                             auto_thresholds_db: vec![],
+                            saturation_enabled: None,
+                            saturation_flavor: None,
                         };
                         4
                     ],

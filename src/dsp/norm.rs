@@ -239,13 +239,10 @@ pub struct Stage01Norm {
     // Parameters
     sr: f64,
     n_ch: usize,
-    enable_sc_hp: bool,
-    sc_hp_freq: f64,
     target_lkfs: f64,
     max_gain_db: f64,
     up_range_db: f64,
     dn_range_db: f64,
-    exp_reset_lkfs: f64,
     input_gain_lin: f64,
     output_gain_lin: f64,
     bspline_h: f64,
@@ -259,8 +256,6 @@ pub struct Stage01Norm {
     sc_setup: BiquadmSetup,
     pf_setup: BiquadmSetup,
     g_bq: Biquad3Tier,
-    b0_200: f32,
-    a1_200: f32,
 
     // Global sample/block counters
     sample_idx: u64,
@@ -362,13 +357,10 @@ impl Stage01Norm {
         Self {
             sr,
             n_ch: ch,
-            enable_sc_hp,
-            sc_hp_freq,
             target_lkfs,
             max_gain_db,
             up_range_db,
             dn_range_db,
-            exp_reset_lkfs,
             input_gain_lin,
             output_gain_lin,
             bspline_h,
@@ -378,8 +370,6 @@ impl Stage01Norm {
             sc_setup,
             pf_setup,
             g_bq,
-            b0_200,
-            a1_200,
             sample_idx: 0,
             chunk_idx: 0,
             p_fast: pf_init,
@@ -416,64 +406,6 @@ impl Stage01Norm {
             g_buf: [0.0; MAX_CHUNK],
             hist_scratch: [0.0; DET3_HIST_BINS],
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn reset(&mut self) {
-        self.delay_pos = 0;
-        self.delay_buf.fill(0.0);
-
-        self.sc_setup = build_sc_setup(self.sr, self.enable_sc_hp, self.sc_hp_freq);
-        let (pf_setup, pf_init) = build_pf_setup(self.sr);
-        self.pf_setup = pf_setup;
-
-        let gdb_init = eval_bspline_curve(
-            self.exp_reset_lkfs,
-            self.bspline_h,
-            self.target_lkfs,
-            self.max_gain_db,
-            self.up_range_db,
-            self.dn_range_db,
-        );
-        let g_init = expf((gdb_init as f32) * LN10_OVER_20_F32) * (self.output_gain_lin as f32);
-        precharge_first_order_biquad(
-            &mut self.g_bq,
-            self.b0_200,
-            self.a1_200,
-            g_init * (1.0_f32 - self.b0_200),
-        );
-
-        self.sample_idx = 0;
-        self.chunk_idx = 0;
-
-        self.p_fast = pf_init;
-        self.l_det1 = self.exp_reset_lkfs;
-        self.det1_tau = 64.0;
-
-        let p_init_b2 = 10.0_f64.powf(self.exp_reset_lkfs / 10.0);
-        self.med_win.fill(p_init_b2);
-        self.med_pos = 0;
-        self.l_det2 = self.exp_reset_lkfs;
-
-        let dt4k = 4096.0 / self.sr;
-        self.pf64_ring.fill(0.0);
-        self.pf64_idx = 0;
-        self.pm_fifo.fill(0.0);
-        self.det3_k = 0;
-        self.hist_w.fill(0.0);
-        self.hist_w[det3_l2bin(self.exp_reset_lkfs)] = 0.960 / dt4k;
-        self.p_gate = 0.0;
-        self.l_d3_track = self.exp_reset_lkfs;
-        self.l_i = self.exp_reset_lkfs;
-        self.l_det3 = self.exp_reset_lkfs;
-
-        self.onset_l_min = self.exp_reset_lkfs;
-        self.onset_l_prev = self.exp_reset_lkfs;
-        self.onset_armed = false;
-        self.det3_has_run = false;
-        self.onset_sub512_dip = 0.0;
-
-        self.l_eff = self.exp_reset_lkfs;
     }
 
     fn step_b2_512(&mut self, pf_now: f64) {

@@ -33,11 +33,6 @@ struct ScalarBq {
 }
 
 impl ScalarBq {
-    fn reset(&mut self) {
-        self.z1 = 0.0;
-        self.z2 = 0.0;
-    }
-
     #[inline(always)]
     fn step(&mut self, x: f32) -> f32 {
         let y = self.b0.mul_add(x, self.z1);
@@ -496,20 +491,6 @@ impl BandState {
             .mul_add(u, self.a2[ku])
             .mul_add(u, self.a1[ku])
             .mul_add(u, self.a0[ku])
-    }
-
-    fn reset(&mut self) {
-        self.pk_ring.fill(0.0);
-        self.ring_pos = 0;
-        self.sample_idx = 0;
-        self.g_rel = 1.0;
-        self.dec_hist.fill(1.0);
-        self.lpf50.reset();
-        for c in 0..2 {
-            for e in 0..2 {
-                self.ovs_bq[c][e].reset();
-            }
-        }
     }
 
     fn process_block(
@@ -981,8 +962,12 @@ impl Stage07Comp {
                 a0: [1.0; 10],
                 rel_b,
                 instant_release,
-                use_sat: cfg.saturation_enabled,
-                sat_flavor: cfg.saturation_flavor as i32,
+                use_sat: bcfg
+                    .and_then(|v| v.saturation_enabled)
+                    .unwrap_or(cfg.saturation_enabled),
+                sat_flavor: bcfg
+                    .and_then(|v| v.saturation_flavor)
+                    .unwrap_or(cfg.saturation_flavor) as i32,
                 n_ovs,
                 ovs_bq,
                 pk_ring: vec![0.0; hold_dec],
@@ -1025,32 +1010,6 @@ impl Stage07Comp {
             bands,
             quad_filters,
             scratch: CompScratch::new(DEFAULT_SCRATCH_CAP),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn reset(&mut self) {
-        for c in 0..2 {
-            self.ana_lp1[c].reset();
-            self.ana_hp1[c].reset();
-            self.ana_lp0[c].reset();
-            self.ana_hp0[c].reset();
-            self.ana_lp2[c].reset();
-            self.ana_hp2[c].reset();
-            self.syn_lp0[c].reset();
-            self.syn_hp0[c].reset();
-            self.syn_lp2[c].reset();
-            self.syn_hp2[c].reset();
-            self.syn_lp1[c].reset();
-            self.syn_hp1[c].reset();
-            self.syn_ap0[c].reset();
-            self.syn_ap2[c].reset();
-        }
-        for b in &mut self.bands {
-            b.reset();
-        }
-        for q in &mut self.quad_filters {
-            *q = QuadratureHalfbandAllpass::new();
         }
     }
 

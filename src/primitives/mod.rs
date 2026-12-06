@@ -13,7 +13,7 @@ mod tests {
     use super::apple_libm as m;
     use super::vdsp_biquadm::{Biquad3Tier, BiquadmSetup};
     use super::vdsp_conv as c;
-    use super::vdsp_fft::{DftZop320, DftZrop640, DftZrop1024};
+    use super::vdsp_fft::{DftZop320, DftZrop640};
     use super::vdsp_vec as v;
 
     #[test]
@@ -25,28 +25,13 @@ mod tests {
         assert_eq!(m::exp2f(3.25).to_bits(), 0x4118_37f0);
         assert_eq!(m::exp2f(-0.0).to_bits(), 0x3f80_0000);
 
-        assert_eq!(m::tanhf(-0.0).to_bits(), 0x8000_0000);
-        assert_eq!(m::tanhf(0.1).to_bits(), 0x3dcc_1ebc);
-        assert_eq!(m::tanhf(0.35).to_bits(), 0x3eac_396a);
-        assert_eq!(m::tanhf(0.65).to_bits(), 0x3f12_58f6);
-        assert_eq!(m::tanhf(1.5).to_bits(), 0x3f67_b7cc);
-        assert_eq!(m::tanhf(-20.0).to_bits(), 0xbf80_0000);
-
         let mut vt = [0.0f32; 2];
         m::vvtanhf(&mut vt, &[0.35, -1.5]);
         assert_eq!(vt[0].to_bits(), 0x3eac_396a);
         assert_eq!(vt[1].to_bits(), 0xbf67_b7cc);
 
-        assert_eq!(m::logf(2.718_281_7).to_bits(), 0x3f7f_ffff);
-        assert_eq!(m::logf(0.0).to_bits(), 0xff80_0000);
-        assert_eq!(m::logf(-1.0).to_bits(), 0x7fc0_0000);
         assert_eq!(m::log10f(1000.0).to_bits(), 0x4040_0000);
         assert_eq!(m::log10f(0.37).to_bits(), 0xbedd_14aa);
-
-        let mut vl = [0.0f32; 2];
-        m::vvlog10f(&mut vl, &[0.37, 100.0]);
-        assert_eq!(vl[0].to_bits(), 0xbedd_14ab);
-        assert_eq!(vl[1].to_bits(), 0x4000_0000);
 
         assert_eq!(m::sinf(-0.0).to_bits(), 0x8000_0000);
         assert_eq!(m::sinf(1.234).to_bits(), 0x3f71_9e12);
@@ -59,9 +44,6 @@ mod tests {
         assert_eq!(m::powf(f32::NAN, 0.0).to_bits(), 0x3f80_0000);
         assert_eq!(m::powf(-2.0, 3.0).to_bits(), (-8.0f32).to_bits());
         assert_eq!(m::powf(-2.0, 2.5).to_bits(), 0x7fc0_0000);
-
-        assert_eq!(m::hypotf(3.0, 4.0).to_bits(), 0x40a0_0000);
-        assert_eq!(m::hypotf(f32::NEG_INFINITY, f32::NAN).to_bits(), 0x7f80_0000);
     }
 
     #[test]
@@ -74,16 +56,21 @@ mod tests {
 
         // Verify vpoly_inplace macOS ARM64 overlapping 4-wide tail quirk (P=3, N=5)
         let coef = [-0.153_421_37f32, 0.0, 1.011_726_7, 0.0];
+        let eval_poly = |xv: f32| {
+            let mut acc = coef[0];
+            for &ck in &coef[1..] {
+                acc = acc.mul_add(xv, ck);
+            }
+            acc
+        };
         let x = [0.1f32, 0.2, 0.3, 0.4, 0.5];
-        let mut oop = [0.0f32; 5];
+        let oop = x.map(eval_poly);
         let mut ip = x;
-        v::vpoly(&coef, &x, &mut oop);
         v::vpoly_inplace(&coef, &mut ip);
         assert_eq!(ip[0].to_bits(), oop[0].to_bits());
         assert_eq!(ip[4].to_bits(), oop[4].to_bits());
         // Indices 1, 2, 3 are re-evaluated as P(P(x)) on macOS ARM64
-        let mut pp = [0.0f32; 5];
-        v::vpoly(&coef, &oop, &mut pp);
+        let pp = oop.map(eval_poly);
         for k in 1..4 {
             assert_eq!(ip[k].to_bits(), pp[k].to_bits());
         }
@@ -191,7 +178,6 @@ mod tests {
         }
         let (mut or, mut oi) = ([0.0f32; 320], [0.0f32; 320]);
         let z320_f = DftZop320::new_forward();
-        let z320_i = DftZop320::new_inverse();
         z320_f.execute(&ir, &ii, &mut or, &mut oi);
         assert_eq!(or[0].to_bits(), 0x43ff_3332);
         assert_eq!(oi[0].to_bits(), 0xc37f_3332);
@@ -199,12 +185,6 @@ mod tests {
         assert_eq!(oi[17].to_bits(), 0x4124_c2d9);
 
         let (mut rr, mut ri) = ([0.0f32; 320], [0.0f32; 320]);
-        z320_i.execute(&or, &oi, &mut rr, &mut ri);
-        for k in 0..320 {
-            assert!((rr[k] / 320.0 - ir[k]).abs() < 1e-4);
-            assert!((ri[k] / 320.0 - ii[k]).abs() < 1e-4);
-        }
-
         let r640_f = DftZrop640::new_forward();
         let r640_i = DftZrop640::new_inverse();
         r640_f.execute(&ir, &ii, &mut or, &mut oi);
@@ -217,18 +197,5 @@ mod tests {
             assert!((rr[k] / 1280.0 - ir[k]).abs() < 1e-4);
             assert!((ri[k] / 1280.0 - ii[k]).abs() < 1e-4);
         }
-
-        let mut ir5 = [0.0f32; 512];
-        let mut ii5 = [0.0f32; 512];
-        for k in 0..512 {
-            ir5[k] = (k as f32) * 0.01;
-            ii5[k] = -(k as f32) * 0.005;
-        }
-        let (mut or5, mut oi5) = ([0.0f32; 512], [0.0f32; 512]);
-        DftZrop1024::new_inverse().execute(&ir5, &ii5, &mut or5, &mut oi5);
-        assert_eq!(or5[0].to_bits(), 0x4523_851e);
-        assert_eq!(oi5[0].to_bits(), 0xc35e_e2a0);
-        assert_eq!(or5[17].to_bits(), 0xc1ec_957b);
-        assert_eq!(oi5[17].to_bits(), 0x41df_fd0e);
     }
 }

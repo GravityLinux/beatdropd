@@ -577,7 +577,10 @@ impl LsmMechChannel {
         let eff_amp = (spec.mechanical.amplitude_limit - spec.mechanical.pilot_headroom.max(0.0))
             .max(0.01);
         let g_vel_min = 10.0_f64.powf(-spec.mechanical.max_velocity_attenuation_db.abs() / 20.0);
-        let band_centers = derive_band_centers(spec.mechanical.velocity_band_hz);
+        let band_centers = spec
+            .mechanical
+            .band_centers_hz
+            .unwrap_or_else(|| derive_band_centers(spec.mechanical.velocity_band_hz));
         let h_band = build_band_kernels(band_centers, fs);
 
         let masker = spec.mechanical.velocity_masking.as_ref().map(|m| {
@@ -1487,6 +1490,7 @@ mod tests {
                 velocity_limit_m_s: 0.045578,
                 max_velocity_attenuation_db: 11.0,
                 velocity_band_hz: [280.0, 1450.0],
+                band_centers_hz: Some([160.0, 400.0, 600.0, 900.0, 2000.0]),
                 velocity_ignore_low_band: true,
                 velocity_ignore_high_band: true,
                 velocity_masking: if with_masking {
@@ -1564,6 +1568,7 @@ mod tests {
                 velocity_limit_m_s: 0.0,
                 max_velocity_attenuation_db: 36.0,
                 velocity_band_hz: [150.0, 1950.0],
+                band_centers_hz: None,
                 velocity_ignore_low_band: false,
                 velocity_ignore_high_band: false,
                 velocity_masking: None,

@@ -491,41 +491,6 @@ impl Stage09ControlFreak {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn reset(&mut self) {
-        self.det_d = 0.0;
-        if let Some(s) = &mut self.det_setup {
-            s.reset_state();
-        }
-        if let Some(s) = &mut self.de_pre_setup {
-            s.reset_state();
-        }
-        if let Some(s) = &mut self.de_post_setup {
-            s.reset_state();
-        }
-        for h in &mut self.os_up_hist {
-            h.fill(0.0);
-        }
-        for h in &mut self.os_dn_hist {
-            h.fill(0.0);
-        }
-        for h in &mut self.tp_hist {
-            h.fill(0.0);
-        }
-        for d in &mut self.lim_delay {
-            d.fill(0.0);
-        }
-        self.lim_delay_pos = 0;
-        self.os_sample_count = 0;
-        self.os_inv_s_pos = 0;
-        self.os_inv_s_delay.fill(1.0);
-        self.g_inst_ring.fill(1.0);
-        self.g_inst_pos = 0;
-        self.g_inst_filled = 0;
-        self.g_hold_hist.fill(1.0);
-        self.lim_idle_blocks = 0;
-    }
-
     pub fn process(&mut self, channels: &mut [&mut [f32]]) {
         let m = self.ch_indices.len();
         if m == 0 || channels.is_empty() {

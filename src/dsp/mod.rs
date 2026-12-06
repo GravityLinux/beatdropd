@@ -46,11 +46,6 @@ use self::xtc::Stage04Xtc;
 
 const MAX_BLOCK_FRAMES: usize = 2048;
 
-#[inline]
-fn lin_to_db(lin: f64) -> f64 {
-    20.0 * lin.max(1e-12).log10()
-}
-
 #[derive(Debug)]
 enum GenericStage {
     Route(StageRoute),
@@ -447,9 +442,4 @@ impl SpeakerPipeline {
     pub fn snapshot(&self, now_unix_s: u64) -> ThermalSnapshot {
         self.stage10_safety.snapshot(now_unix_s)
     }
-}
-
-#[allow(dead_code)]
-pub fn gain_to_db(lin: f64) -> f64 {
-    lin_to_db(lin)
 }

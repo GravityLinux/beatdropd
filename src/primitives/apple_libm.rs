@@ -116,41 +116,6 @@ const INVC_128: [f64; 128] = bits_to_f64([
     0x3fe0410410410410, 0x3fe03091b51f5e1a, 0x3fe0204081020408, 0x3fe0101010101010,
 ]);
 
-const LOG_T_128: [f64; 128] = bits_to_f64([
-    0x0000000000000000, 0x3f7fe02a6b106789, 0x3f8fc0a8b0fc03e4, 0x3f97b91b07d5b11b,
-    0x3f9f829b0e783300, 0x3fa39e87b9febd60, 0x3fa77458f632dcfc, 0x3fab42dd711971bf,
-    0x3faf0a30c01162a6, 0x3fb16536eea37ae1, 0x3fb341d7961bd1d1, 0x3fb51b073f06183f,
-    0x3fb6f0d28ae56b4c, 0x3fb8c345d6319b21, 0x3fba926d3a4ad563, 0x3fbc5e548f5bc743,
-    0x3fbe27076e2af2e6, 0x3fbfec9131dbeabb, 0x3fc0d77e7cd08e59, 0x3fc1b72ad52f67a0,
-    0x3fc29552f81ff523, 0x3fc371fc201e8f74, 0x3fc44d2b6ccb7d1e, 0x3fc526e5e3a1b438,
-    0x3fc5ff3070a793d4, 0x3fc6d60fe719d21d, 0x3fc7ab890210d909, 0x3fc87fa06520c911,
-    0x3fc9525a9cf456b4, 0x3fca23bc1fe2b563, 0x3fcaf3c94e80bff3, 0x3fcbc286742d8cd6,
-    0x3fcc8ff7c79a9a22, 0x3fcd5c216b4fbb91, 0x3fce27076e2af2e6, 0x3fcef0adcbdc5936,
-    0x3fcfb9186d5e3e2b, 0x3fd0402594b4d041, 0x3fd0a324e27390e3, 0x3fd1058bf9ae4ad5,
-    0x3fd1675cababa60e, 0x3fd1c898c16999fb, 0x3fd22941fbcf7966, 0x3fd2895a13de86a3,
-    0x3fd2e8e2bae11d31, 0x3fd347dd9a987d55, 0x3fd3a64c556945ea, 0x3fd404308686a7e4,
-    0x3fd4618bc21c5ec2, 0x3fd4be5f957778a1, 0x3fd51aad872df82d, 0x3fd5767717455a6c,
-    0x3fd5d1bdbf5809ca, 0x3fd62c82f2b9c795, 0x3fd686c81e9b14af, 0x3fd6e08eaa2ba1e4,
-    0x3fd739d7f6bbd007, 0x3fd792a55fdd47a2, 0x3fd7eaf83b82afc3, 0x3fd842d1da1e8b17,
-    0x3fd89a3386c1425b, 0x3fd8f11e873662c7, 0x3fd947941c2116fb, 0x3fd99d958117e08b,
-    0x3fd9f323ecbf984c, 0x3fda484090e5bb0a, 0x3fda9cec9a9a084a, 0x3fdaf1293247786b,
-    0x3fdb44f77bcc8f63, 0x3fdb9858969310fb, 0x3fdbeb4d9da71b7c, 0x3fdc3dd7a7cdad4d,
-    0x3fdc8ff7c79a9a22, 0x3fdce1af0b85f3eb, 0x3fdd32fe7e00ebd5, 0x3fdd83e7258a2f3e,
-    0x3fddd46a04c1c4a1, 0x3fde24881a7c6c26, 0x3fde744261d68788, 0x3fdec399d2468cc0,
-    0x3fdf128f5faf06ed, 0x3fdf6123fa7028ac, 0x3fdfaf588f78f31f, 0x3fdffd2e0857f498,
-    0x3fe02552a5a5d0ff, 0x3fe04bdf9da926d2, 0x3fe0723e5c1cdf40, 0x3fe0986f4f573521,
-    0x3fe0be72e4252a83, 0x3fe0e44985d1cc8c, 0x3fe109f39e2d4c97, 0x3fe12f719593efbc,
-    0x3fe154c3d2f4d5ea, 0x3fe179eabbd899a1, 0x3fe19ee6b467c96f, 0x3fe1c3b81f713c25,
-    0x3fe1e85f5e7040d0, 0x3fe20cdcd192ab6e, 0x3fe23130d7bebf43, 0x3fe2555bce98f7cb,
-    0x3fe2795e1289b11b, 0x3fe29d37fec2b08b, 0x3fe2c0e9ed448e8c, 0x3fe2e47436e40268,
-    0x3fe307d7334f10be, 0x3fe32b1339121d71, 0x3fe34e289d9ce1d3, 0x3fe37117b54747b6,
-    0x3fe393e0d3562a1a, 0x3fe3b68449fffc23, 0x3fe3d9026a7156fb, 0x3fe3fb5b84d16f42,
-    0x3fe41d8fe84672ae, 0x3fe43f9fe2f9ce67, 0x3fe4618bc21c5ec2, 0x3fe48353d1ea88df,
-    0x3fe4a4f85db03ebb, 0x3fe4c679afccee3a, 0x3fe4e7d811b75bb1, 0x3fe50913cc01686b,
-    0x3fe52a2d265bc5ab, 0x3fe54b2467999498, 0x3fe56bf9d5b3f399, 0x3fe58cadb5cd7989,
-    0x3fe5ad404c359f2d, 0x3fe5cdb1dc6c1765, 0x3fe5ee02a9241675, 0x3fe60e32f44788d9,
-]);
-
 const LOG2_T_128: [f64; 128] = bits_to_f64([
     0x0000000000000000, 0x3f86fe50b6ef0851, 0x3f96e79685c2d22a, 0x3fa11cd1d5133413,
     0x3fa6bad3758efd87, 0x3fac4dfab90aab5f, 0x3fb0eb389fa29f9b, 0x3fb3aa2fdd27f1c3,
@@ -309,76 +274,8 @@ pub fn exp2f(x: f32) -> f32 {
 }
 
 // =========================================================================
-// 2. tanhf & vvtanhf
+// 2. vvtanhf
 // =========================================================================
-
-#[inline(always)]
-fn tanhf_horner11(x: f32, c: &[u32; 5]) -> f32 {
-    let x2 = x * x;
-    let p = x2.mul_add(
-        x2.mul_add(
-            x2.mul_add(
-                x2.mul_add(f32::from_bits(c[4]), f32::from_bits(c[3])),
-                f32::from_bits(c[2]),
-            ),
-            f32::from_bits(c[1]),
-        ),
-        f32::from_bits(c[0]),
-    );
-    x.mul_add(x2 * p, x)
-}
-
-/// Bit-exact macOS ARM64 `tanhf`.
-pub fn tanhf(x: f32) -> f32 {
-    let ux = x.to_bits();
-    let ax = ux & 0x7fff_ffff;
-    let sgn = ux & 0x8000_0000;
-
-    if ax >= 0x7f80_0000 {
-        if ax > 0x7f80_0000 {
-            return x + x;
-        }
-        return f32::from_bits(sgn | 0x3f80_0000);
-    }
-    if ax < 0x3980_0000 {
-        return x;
-    }
-    if ax < 0x3e00_0000 {
-        let x2 = x * x;
-        return x.mul_add(
-            x2 * f32::from_bits(0x3e07_5604).mul_add(x2, f32::from_bits(0xbeaa_a9ed)),
-            x,
-        );
-    }
-    if ax < 0x3f00_0000 {
-        const C1: [u32; 5] = [
-            0xbeaa_aaa6,
-            0x3e08_8701,
-            0xbd5c_b058,
-            0x3cad_d2b4,
-            0xbbd6_21d2,
-        ];
-        return tanhf_horner11(x, &C1);
-    }
-    if ax < 0x3f40_0000 {
-        const C2: [u32; 5] = [
-            0xbeaa_a8ae,
-            0x3e08_51d2,
-            0xbd58_5d60,
-            0x3c99_1673,
-            0xbb88_3ecc,
-        ];
-        return tanhf_horner11(x, &C2);
-    }
-    if ax >= 0x4110_2cb4 {
-        return f32::from_bits(sgn | 0x3f80_0000);
-    }
-
-    let fx = f32::from_bits(ax);
-    let e = expf_kernel_d(-2.0 * (fx as f64));
-    let r = ((1.0 - e) / (1.0 + e)) as f32;
-    f32::from_bits(r.to_bits() | sgn)
-}
 
 #[inline(always)]
 fn vvexpm1f_pos(u: f32) -> f32 {
@@ -446,51 +343,8 @@ pub fn vvtanhf(out: &mut [f32], input: &[f32]) {
 }
 
 // =========================================================================
-// 3. logf, log10f, vvlog10f
+// 3. log10f & vvlog10f_scalar
 // =========================================================================
-
-/// Bit-exact macOS ARM64 `logf`.
-pub fn logf(mut x: f32) -> f32 {
-    let mut ux = x.to_bits();
-    let ax = ux & 0x7fff_ffff;
-    if ax == 0 {
-        return f32::from_bits(0xff80_0000);
-    }
-    if ax > 0x7f80_0000 {
-        return x;
-    }
-    if ux >= 0x8000_0000 {
-        return f32::from_bits(0x7fc0_0000);
-    }
-    if ux == 0x7f80_0000 {
-        return x;
-    }
-
-    let mut e: i32 = 0;
-    if ux < 0x0080_0000 {
-        x *= f32::from_bits(0x4b80_0000); // 2^24
-        ux = x.to_bits();
-        e = -24;
-    }
-
-    e += ((ux >> 23) as i32) - 127;
-    let mant = ux & 0x007f_ffff;
-    let mut j = ((mant + 0x8000) >> 16) as usize;
-    let mut m = f32::from_bits(0x3f80_0000 | mant) as f64;
-    if j == 128 {
-        j = 0;
-        e += 1;
-        m *= 0.5;
-    }
-
-    let r = m.mul_add(INVC_128[j], -1.0);
-    const C1: f64 = f64::from_bits(0x3fefffffffff6c3a); // 0x1.fffffffff6c3ap-1
-    const C2: f64 = f64::from_bits(0xbfe0000600200000); // -0x1.0000600200000p-1
-    const C3: f64 = f64::from_bits(0x3fd5556160000000); // 0x1.5556160000000p-2
-    const LN2: f64 = f64::from_bits(0x3fe62e42fefa39ef); // 0x1.62e42fefa39efp-1
-    let poly = r * r.mul_add(r.mul_add(C3, C2), C1);
-    (e as f64).mul_add(LN2, LOG_T_128[j] + poly) as f32
-}
 
 /// Bit-exact macOS ARM64 `log10f`.
 pub fn log10f(mut x: f32) -> f32 {
@@ -635,13 +489,6 @@ pub(crate) fn vvlog10f_scalar(x: f32) -> f32 {
         return x;
     }
     f32::from_bits(0x3e9a_209b) * vvlog2f_scalar(x)
-}
-
-/// Bit-exact macOS ARM64 Accelerate `vvlog10f`.
-pub fn vvlog10f(out: &mut [f32], input: &[f32]) {
-    for (o, &x) in out.iter_mut().zip(input.iter()) {
-        *o = vvlog10f_scalar(x);
-    }
 }
 
 // =========================================================================
@@ -926,24 +773,4 @@ pub fn powf(x: f32, y: f32) -> f32 {
     const E1: f64 = f64::from_bits(0x3fe62e4453e10400); // 0x1.62e4453e10400p-1
     const E2: f64 = f64::from_bits(0x3fcebfbdff280000); // 0x1.ebfbdff280000p-3
     ((res_sign * scale) * re.mul_add(re.mul_add(E2, E1), 1.0)) as f32
-}
-
-/// Bit-exact macOS ARM64 `hypotf`.
-pub fn hypotf(x: f32, y: f32) -> f32 {
-    let ax = x.to_bits() & 0x7fff_ffff;
-    let ay = y.to_bits() & 0x7fff_ffff;
-    // IEEE-754: +-Inf overrides NaN
-    if ax == 0x7f80_0000 || ay == 0x7f80_0000 {
-        return f32::from_bits(0x7f80_0000);
-    }
-    // NaN propagation: x wins over y, quiets sNaN preserving sign + payload
-    if ax > 0x7f80_0000 {
-        return x + x;
-    }
-    if ay > 0x7f80_0000 {
-        return y + y;
-    }
-    let dx = x as f64;
-    let dy = y as f64;
-    ((dx * dx) + (dy * dy)).sqrt() as f32
 }
