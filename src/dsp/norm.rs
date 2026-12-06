@@ -654,7 +654,7 @@ impl Stage01Norm {
                 for i in 0..n {
                     let v = ch0[i] * in_g;
                     self.x_l[i] = v;
-                    self.x_r[i] = v;
+                    self.x_r[i] = 0.0;
                 }
             } else {
                 let ch0 = &channels[0][pos..pos + n];

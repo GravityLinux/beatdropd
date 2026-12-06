@@ -1089,6 +1089,7 @@ impl DynPeakingState {
         let max_cut = self.g_db_max.abs();
         let is_down = self.g_db_max < 0.0;
 
+        let sc_offset = if self.sc1.is_some() { HALF_POWER_DB } else { 0.0 };
         if self.ar_en {
             let mut acc = 0.0_f64;
             for k in 0..m {
@@ -1105,7 +1106,7 @@ impl DynPeakingState {
             } else {
                 self.env = self.a_rel * self.env + (1.0 - self.a_rel) * rms;
             }
-            let lvl_db = 20.0 * (self.env + 1e-30).log10() - HALF_POWER_DB;
+            let lvl_db = 20.0 * (self.env + 1e-30).log10() - sc_offset;
             let clamped = dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, max_cut, false);
             let gt = 10.0_f64.powf((if is_down { -clamped } else { clamped }) / 20.0) as f32;
             gin[..m].fill(gt);
@@ -1119,7 +1120,7 @@ impl DynPeakingState {
                 let sc = self.bp_sc.step(x_sc);
                 self.env2 = self.hb.env2(sc);
                 if (i & 15) == 0 {
-                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - HALF_POWER_DB;
+                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - sc_offset;
                     let clamped =
                         dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, max_cut, false);
                     self.cur_gt =
@@ -1285,6 +1286,7 @@ impl DynLowShelfState {
         self.ensure_settled(fs, m);
         let n_ch = channels.len().min(self.z_old.len());
 
+        let sc_offset = if self.sc1.is_some() { HALF_POWER_DB } else { 0.0 };
         if self.ar_en {
             let mut acc = 0.0_f64;
             for k in 0..m {
@@ -1301,7 +1303,7 @@ impl DynLowShelfState {
             } else {
                 self.env = self.a_rel * self.env + (1.0 - self.a_rel) * rms;
             }
-            let lvl_db = 20.0 * (self.env + 1e-30).log10() - HALF_POWER_DB;
+            let lvl_db = 20.0 * (self.env + 1e-30).log10() - sc_offset;
             let clamped = dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, self.max_boost, true);
             let gt = 10.0_f64.powf(clamped / 20.0) as f32;
             gin[..m].fill(gt);
@@ -1315,7 +1317,7 @@ impl DynLowShelfState {
                 let sc = self.sc_lp.step(x_sc);
                 self.env2 = self.hb.env2(sc);
                 if (i & 15) == 0 {
-                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - HALF_POWER_DB;
+                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - sc_offset;
                     let clamped = dyn_gain_db_bsp3(
                         lvl_db,
                         self.thresh_db,
@@ -1522,6 +1524,7 @@ impl DynHighShelfState {
         let is_up = self.g_db_max > 0.0;
         let max_abs = self.g_db_max.abs();
 
+        let sc_offset = if self.sc1.is_some() { HALF_POWER_DB } else { 0.0 };
         if self.ar_en {
             let mut acc = 0.0_f64;
             for k in 0..m {
@@ -1538,7 +1541,7 @@ impl DynHighShelfState {
             } else {
                 self.env = self.a_rel * self.env + (1.0 - self.a_rel) * rms;
             }
-            let lvl_db = 20.0 * (self.env + 1e-30).log10() - HALF_POWER_DB;
+            let lvl_db = 20.0 * (self.env + 1e-30).log10() - sc_offset;
             let clamped = dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, max_abs, is_up);
             let gt = 10.0_f64.powf((if is_up { clamped } else { -clamped }) / 20.0) as f32;
             gin[..m].fill(gt);
@@ -1552,7 +1555,7 @@ impl DynHighShelfState {
                 let sc = self.sc_hp.step(x_sc);
                 self.env2 = self.hb.env2(sc);
                 if (i & 15) == 0 {
-                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - HALF_POWER_DB;
+                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - sc_offset;
                     let clamped =
                         dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, max_abs, is_up);
                     self.cur_gt =

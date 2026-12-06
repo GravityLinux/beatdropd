@@ -47,7 +47,15 @@ has_config() {
     return 1
 }
 
-if has_config; then
+config_valid() {
+    has_config || return 1
+    if [ -x /usr/bin/beatdropd ]; then
+        /usr/bin/beatdropd --config-dir "$STATE_DIR" --verify >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+if config_valid; then
     exit 0
 fi
 
@@ -82,8 +90,8 @@ if [ -n "$all_fw" ]; then
     "$EXTRACTOR" --output-dir "$STATE_DIR" --all-firmware "$all_fw" || :
 fi
 
-# Tier 2 / Tier 3 fallback if Tier 1 did not provide tunings for this AcousticID.
-if ! has_config; then
+# Tier 2 / Tier 3 fallback if Tier 1 did not provide valid tunings for this AcousticID.
+if ! config_valid; then
     "$EXTRACTOR" --output-dir "$STATE_DIR" --fetch-apple || :
 fi
 
