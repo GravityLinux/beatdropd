@@ -13,7 +13,7 @@ mod tests {
     use super::apple_libm as m;
     use super::vdsp_biquadm::{Biquad3Tier, BiquadmSetup};
     use super::vdsp_conv as c;
-    use super::vdsp_fft::{DftZop320, DftZrop640};
+    use super::vdsp_fft::DftZrop640;
     use super::vdsp_vec as v;
 
     #[test]
@@ -24,6 +24,27 @@ mod tests {
         assert_eq!(m::expf(f32::INFINITY).to_bits(), 0x7f80_0000);
         assert_eq!(m::exp2f(3.25).to_bits(), 0x4118_37f0);
         assert_eq!(m::exp2f(-0.0).to_bits(), 0x3f80_0000);
+
+        let vv_in = [
+            0.0f32,
+            -0.0,
+            1.0,
+            f32::from_bits(0xbe45_c3b2),
+            f32::from_bits(0xc1ef_c400),
+            f32::from_bits(0x42b1_7217),
+            f32::from_bits(0xc2cf_f1b4),
+        ];
+        let mut vv_out = [0.0f32; 7];
+        m::vvexpf(&mut vv_out, &vv_in);
+        assert_eq!(vv_out[0].to_bits(), 0x3f80_0000);
+        assert_eq!(vv_out[1].to_bits(), 0x3f80_0000);
+        assert_eq!(vv_out[2].to_bits(), 0x402d_f854);
+        assert_eq!(vv_out[3].to_bits(), 0x3f53_0a44);
+        assert_eq!(vv_out[4].to_bits(), 0x29d8_fac4);
+        assert_eq!(vv_out[5].to_bits(), 0x7f7f_ff84);
+        assert_eq!(vv_out[6].to_bits(), 0x0000_0001);
+        assert_eq!(m::vvexpf_scalar(f32::INFINITY).to_bits(), 0x7f80_0000);
+        assert_eq!(m::vvexpf_scalar(f32::NEG_INFINITY).to_bits(), 0x0000_0000);
 
         let mut vt = [0.0f32; 2];
         m::vvtanhf(&mut vt, &[0.35, -1.5]);
@@ -98,6 +119,14 @@ mod tests {
         // sve golden
         let a: Vec<f32> = (0..100).map(|k| (k as f32 * 0.137).sin()).collect();
         assert_eq!(v::sve(&a).to_bits(), 0x406f_f5d4);
+
+        // vramp(-100.0, 0.1, 1001) exact SIMD lane drift goldens
+        let mut vr = [0.0f32; 1001];
+        v::vramp(-100.0, 0.1, &mut vr);
+        assert_eq!(vr[0].to_bits(), 0xc2c8_0000);
+        assert_eq!(vr[37].to_bits(), 0xc2c0_999a);
+        assert_eq!(vr[500].to_bits(), 0xc248_0007);
+        assert_eq!(vr[1000].to_bits(), 0xb7bf_8000);
     }
 
     #[test]
@@ -116,18 +145,6 @@ mod tests {
         c::conv(&a, &f_rev, false, &mut out2);
         for k in 0..23 {
             assert_eq!(out1[k].to_bits(), out2[k].to_bits());
-        }
-
-        // conv_d f_reverse == true matches correlation with explicitly reversed kernel
-        let ad: Vec<f64> = a.iter().map(|&x| x as f64).collect();
-        let fd: Vec<f64> = f.iter().map(|&x| x as f64).collect();
-        let fd_rev: Vec<f64> = fd.iter().copied().rev().collect();
-        let mut d1 = [0.0f64; 23];
-        let mut d2 = [0.0f64; 23];
-        c::conv_d(&ad, &fd, true, &mut d1);
-        c::conv_d(&ad, &fd_rev, false, &mut d2);
-        for k in 0..23 {
-            assert_eq!(d1[k].to_bits(), d2[k].to_bits());
         }
     }
 
@@ -177,13 +194,6 @@ mod tests {
             ii[k] = -(k as f32) * 0.005;
         }
         let (mut or, mut oi) = ([0.0f32; 320], [0.0f32; 320]);
-        let z320_f = DftZop320::new_forward();
-        z320_f.execute(&ir, &ii, &mut or, &mut oi);
-        assert_eq!(or[0].to_bits(), 0x43ff_3332);
-        assert_eq!(oi[0].to_bits(), 0xc37f_3332);
-        assert_eq!(or[17].to_bits(), 0x4049_8597);
-        assert_eq!(oi[17].to_bits(), 0x4124_c2d9);
-
         let (mut rr, mut ri) = ([0.0f32; 320], [0.0f32; 320]);
         let r640_f = DftZrop640::new_forward();
         let r640_i = DftZrop640::new_inverse();

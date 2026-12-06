@@ -44,25 +44,19 @@ pub fn vsdiv(a: &[f32], scalar: f32, c: &mut [f32]) {
 // 2. Linear ramp and crossfade operations (16-byte-aligned vector path)
 // =========================================================================
 
-/// Linearly interpolated ramp from `a` to `b` over `c.len()` samples
-/// (matches `vDSP_vgen` on 16-byte-aligned buffers).
+/// Linear ramp `c[i] = start + i * step` (matches `vDSP_vramp` on 16-byte-aligned buffers).
 ///
 /// Uses the deterministic 16-byte-aligned macOS ARM64 Accelerate vector path
-/// so results do not vary with Rust stack or struct slice alignment.
-pub fn vgen(a: f32, b: f32, c: &mut [f32]) {
+/// so SIMD lane rounding drift matches native `vDSP_vramp` to 0 ULP.
+pub fn vramp(start: f32, step: f32, c: &mut [f32]) {
     let n = c.len();
     if n == 0 {
         return;
     }
-    if n == 1 {
-        c[0] = a;
-        return;
-    }
-    let step = (b - a) / ((n - 1) as f32);
 
     let mut idx: usize = 0;
     let mut rem: usize = n;
-    let mut r = a;
+    let mut r = start;
 
     if rem >= 4 {
         let mut v0 = [
@@ -121,6 +115,24 @@ pub fn vgen(a: f32, b: f32, c: &mut [f32]) {
         idx += 1;
         rem -= 1;
     }
+}
+
+/// Linearly interpolated ramp from `a` to `b` over `c.len()` samples
+/// (matches `vDSP_vgen` on 16-byte-aligned buffers).
+///
+/// Uses the deterministic 16-byte-aligned macOS ARM64 Accelerate vector path
+/// so results do not vary with Rust stack or struct slice alignment.
+pub fn vgen(a: f32, b: f32, c: &mut [f32]) {
+    let n = c.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        c[0] = a;
+        return;
+    }
+    let step = (b - a) / ((n - 1) as f32);
+    vramp(a, step, c);
 }
 
 /// Dual-channel ramp multiply (matches `vDSP_vrampmul2` on 16-byte-aligned buffers).

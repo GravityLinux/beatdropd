@@ -8,28 +8,34 @@
 //! - 192-sample post-filterbank delay (`160` AttackTime + `32` SpeakerResponseLookAhead =
 //!   exact `352`-sample total latency matching `bypass_buf[352]`).
 //! - Bilinear float64 Thiele-Small velocity `H_v(z)` & displacement `H_x(z)` predictors
-//!   supporting live closed-loop `R_dc(T)` updates and conservative cold-`R_dc` fallback.
+//!   with post-limiter output biquads (`hv_out_bq`, `hx_out_bq`) for exact ZIR + ZSR
+//!   lookahead decomposition, supporting live closed-loop `R_dc(T)` updates and conservative
+//!   cold-`R_dc` fallback.
 //! - Exact sequential `Velocity -> Displacement -> SamplePeak` iterative worst-peak
-//!   water-filling solver with `C^1` exponential soft-knee, `MaxVelocityAttenuation` floor,
-//!   `VelocityIgnoreLowBand` / `VelocityIgnoreHighBand` post-solve exemption, and `2.0 * v_lim`
-//!   overflow fallback rule.
-//! - Exact 160-sample raised-cosine attack ramp and 1-pole exponential release
-//!   (`LowBandReleaseTime` on Band 0, `FastReleaseTime` on Bands 1..4), plus 0-ULP idle bypass.
-//! - Psychoacoustic cross-channel velocity masking engine: optional 1024-tap `TweeterResponse`
-//!   FIR convolution via `dotpr` (or flat `spl_offset_db` fallback), 320-sample-hop Hann
-//!   `DftZop320`, bottom-75% linear power + Johnston SFM tonality rejection, 2-state adaptive
-//!   attack (`e_slow`), and `10.5 dB` deadband hysteresis release.
+//!   water-filling solver (64 iterations) with `C^1` exponential soft-knee, Pass-2
+//!   upper-bounded releasing-band coupling, per-sample `v_lim_win` delay line with
+//!   falling-`v_lim` linear V-curve ramp, `MaxVelocityAttenuation` floor, and
+//!   `VelocityIgnoreLowBand` / `VelocityIgnoreHighBand` post-solve exemption.
+//! - Exact 160-sample raised-cosine attack ramp (`0.99` attack-target margin applied after
+//!   `g_vel_min` floor clamping) and 1-pole Euler release (`LowBandReleaseTime` on Band 0,
+//!   `FastReleaseTime` on Bands 1..4), plus 0-ULP idle bypass.
+//! - Psychoacoustic cross-channel velocity masking engine: 640-pt Hann-windowed real DFT
+//!   (`DftZrop640`, 608-sample Hann window zero-padded to 640), precomputed frequency-domain
+//!   `|H_tw(k*df)|^2` (or flat `spl_offset_db` fallback), critical-band subband median with
+//!   top-2 drop, full-band `L2/L1` tonality penalty, zero-latency `+3.0 / -12.0 dB`
+//!   asymmetric deadband hysteresis, 3-state adaptive attack, and multi-tweeter max pooling.
 //! - Conservative `g_slow` (thermal + Class-D power-rail gain from `SafetyEngine`) applied
 //!   per-sample with Apple `min()` precedence (no double-cutting thermal into mechanical),
 //!   hard sample-peak clamp, and non-finite sanitization.
 
 #![forbid(unsafe_code)]
 
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use crate::config::{DriverSafetySpec, SafetyConfig, VelocityMaskingSpec};
 use crate::primitives::vdsp_conv::dotpr;
-use crate::primitives::vdsp_fft::DftZop320;
+use crate::primitives::vdsp_fft::DftZrop640;
+use crate::primitives::vdsp_vec::ctoz;
 use crate::safety::MAX_SAFETY_CHANNELS;
 
 pub const LSM_TOTAL_DELAY: usize = 352;
@@ -47,10 +53,11 @@ const DELAY_MASK: usize = DELAY_RING - 1;
 const TW_IR_LEN: usize = 1024;
 const TW_RING_LEN: usize = 2048;
 const TW_RING_MASK: usize = TW_RING_LEN - 1;
-const MASK_DFT_LEN: usize = 320;
-const OV_LEN: usize = 112;
+const MASK_DFT_LEN: usize = 640;
+const MASK_DFT_HALF: usize = MASK_DFT_LEN / 2;
+const MASK_WIN_LEN: usize = 608;
 const UWIN_MAX: usize = POST_DELAY + CHUNK_MAX; // 448
-const MWIN_MAX: usize = OV_LEN + 32 + CHUNK_MAX; // 400
+const PASS2_REL_THRESH: f64 = FRAC_1_SQRT_2; // exact -3 dB (0.7071067811865476)
 
 /// Per-channel telemetry returned from one `LsmMechEngine::process_subblock` call.
 #[derive(Debug, Clone, Copy, Default)]
@@ -95,29 +102,59 @@ impl Bq64 {
     }
 }
 
+/// Scratch buffers for 640-pt masking DFT (pre-allocated inside `LsmScratch`, zero RT allocs).
+#[derive(Debug)]
+struct MaskScratch {
+    windowed: [f32; MASK_DFT_LEN],
+    in_r: [f32; MASK_DFT_HALF],
+    in_i: [f32; MASK_DFT_HALF],
+    out_r: [f32; MASK_DFT_HALF],
+    out_i: [f32; MASK_DFT_HALF],
+    sp: [f64; MASK_DFT_HALF],
+    sb_val: [f64; MASK_DFT_HALF],
+}
+
+impl MaskScratch {
+    fn new() -> Self {
+        Self {
+            windowed: [0.0; MASK_DFT_LEN],
+            in_r: [0.0; MASK_DFT_HALF],
+            in_i: [0.0; MASK_DFT_HALF],
+            out_r: [0.0; MASK_DFT_HALF],
+            out_i: [0.0; MASK_DFT_HALF],
+            sp: [1e-24; MASK_DFT_HALF],
+            sb_val: [0.0; MASK_DFT_HALF],
+        }
+    }
+}
+
 /// Psychoacoustic tweeter->woofer velocity masking detector (pre-allocated, zero RT allocs).
+///
+/// Implements the exact 640-pt Hann-windowed real DFT (`df = 75 Hz`, 608-sample Hann window),
+/// precomputed frequency-domain `|H_tw(k*df)|^2`, critical-band subband table with top-2 drop,
+/// exact even/odd linear-power median, full-band `L2/L1` tonality penalty, zero-latency
+/// `+3.0 / -12.0 dB` asymmetric deadband hysteresis, and 3-state adaptive attack smoother.
 #[derive(Debug)]
 struct MaskingDetector {
     source_channel: usize,
+    sample_rate_hz: f64,
     has_tweeter_ir: bool,
-    tw_ir_rev: Box<[f32; TW_IR_LEN]>,
     tweeter_gain: f64,
-    flat_pa_per_fs: f32,
+    tw_h2: Box<[f64; MASK_DFT_HALF]>,
+    mask_sb_lo: Box<[usize; MASK_DFT_HALF]>,
+    mask_sb_hi: Box<[usize; MASK_DFT_HALF]>,
+    mask_n_sb: usize,
     tw_in_ring: Box<[f32; TW_RING_LEN]>,
-    tw_pa_ring: Box<[f32; TW_RING_LEN]>,
     tw_pos: usize,
     tw_active_cnt: usize,
-    mask_k_lo: usize,
-    mask_k_hi: usize,
-    mask_atk_slow: f64,
-    mask_atk_fast: f64,
-    mask_rel: f64,
+    mask_attack_s: f64,
+    mask_attack_fast_s: f64,
+    mask_release_s: f64,
     mask_attack_range_db: f64,
-    mask_hop_cnt: usize,
-    mask_chunk_acc: usize,
     mask_e_db: f64,
-    mask_e_prev: f64,
-    mask_e_pre: f64,
+    mask_e_hyst: f64,
+    mask_e_fast: f64,
+    mask_e_slow: f64,
     mask_e_smooth: f64,
     velocity_limits_m_s: [f64; 3],
     mask_energy_db: [f64; 4],
@@ -125,208 +162,249 @@ struct MaskingDetector {
 
 impl MaskingDetector {
     fn new(spec: &VelocityMaskingSpec, source_vfs: f64, fs: f64) -> Self {
-        let mut tw_ir_rev = Box::new([0.0f32; TW_IR_LEN]);
         let has_tweeter_ir = !spec.tweeter_ir.is_empty();
+        let mut tw_h2 = Box::new([0.0f64; MASK_DFT_HALF]);
+        let df_m = fs / (MASK_DFT_LEN as f64);
+
         if has_tweeter_ir {
             let len = spec.tweeter_ir.len().min(TW_IR_LEN);
-            // Reverse IR taps so dotpr(ring[start..start+1024], tw_ir_rev) computes causal convolution
-            // y[n] = sum_{m=0..len} h[m] * x[n - m].
-            for m in 0..len {
-                tw_ir_rev[TW_IR_LEN - 1 - m] = spec.tweeter_ir[m];
+            let tg2 = source_vfs * source_vfs;
+            for (k, h2_slot) in tw_h2.iter_mut().enumerate() {
+                let w_k = 2.0 * PI * ((k as f64) * df_m) / fs;
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                for (m, &ir_val) in spec.tweeter_ir.iter().take(len).enumerate() {
+                    let ir_m = ir_val as f64;
+                    let ang = w_k * (m as f64);
+                    re += ir_m * ang.cos();
+                    im += ir_m * ang.sin();
+                }
+                *h2_slot = (re * re + im * im) * tg2;
             }
+        } else {
+            let flat_pa_per_fs = 20e-6_f64 * 10.0_f64.powf(spec.spl_offset_db / 20.0);
+            let flat_h2 = flat_pa_per_fs * flat_pa_per_fs;
+            tw_h2.fill(flat_h2);
         }
-        let flat_pa_per_fs = (20e-6_f64 * 10.0_f64.powf(spec.spl_offset_db / 20.0)) as f32;
 
-        let df_m = fs / (MASK_DFT_LEN as f64);
-        let klo = ((spec.mask_band_hz[0] / df_m).round() as usize).clamp(1, MASK_DFT_LEN / 2 - 1);
-        let khi =
-            ((spec.mask_band_hz[1] / df_m).round() as usize).clamp(klo, MASK_DFT_LEN / 2 - 1);
+        let klo = ((spec.mask_band_hz[0] / df_m).round() as usize).clamp(1, MASK_DFT_HALF - 1);
+        let khi = ((spec.mask_band_hz[1] / df_m).round() as usize).clamp(klo, MASK_DFT_HALF - 1);
 
-        let dt_hop = (MASK_DFT_LEN as f64) / fs;
-        let mask_atk_slow = (-dt_hop / spec.mask_attack_s.max(0.001)).exp();
-        let mask_atk_fast = (-dt_hop / spec.mask_attack_fast_s.max(0.0001)).exp();
-        let mask_rel = (-dt_hop / spec.mask_release_s.max(0.001)).exp();
+        // Critical-band subband table over [klo..=khi] with top-2 subband drop:
+        // k<64: w=1, 64..83: w=2, 84..98: w=3, 99..122: w=4, 123..137: w=5, 138..155: w=6, k>=156: w=8
+        let mut mask_sb_lo = Box::new([0usize; MASK_DFT_HALF]);
+        let mut mask_sb_hi = Box::new([0usize; MASK_DFT_HALF]);
+        let mut n_sb = 0usize;
+        let mut cur_k = 1usize;
+        while cur_k < MASK_DFT_HALF - 1 {
+            let w_sb = if cur_k < 64 {
+                1
+            } else if cur_k < 84 {
+                2
+            } else if cur_k < 99 {
+                3
+            } else if cur_k < 123 {
+                4
+            } else if cur_k < 138 {
+                5
+            } else if cur_k < 156 {
+                6
+            } else {
+                8
+            };
+            let end_k = (cur_k + w_sb).min(MASK_DFT_HALF);
+            if cur_k >= klo && cur_k <= khi {
+                mask_sb_lo[n_sb] = cur_k;
+                mask_sb_hi[n_sb] = end_k;
+                n_sb += 1;
+            }
+            cur_k = end_k;
+        }
+        if n_sb > 2 {
+            n_sb -= 2;
+        } else if n_sb > 0 {
+            n_sb = 1;
+        } else {
+            mask_sb_lo[0] = klo;
+            mask_sb_hi[0] = (khi + 1).min(MASK_DFT_HALF);
+            n_sb = 1;
+        }
 
         Self {
             source_channel: spec.source_channel,
+            sample_rate_hz: fs,
             has_tweeter_ir,
-            tw_ir_rev,
             tweeter_gain: source_vfs,
-            flat_pa_per_fs,
+            tw_h2,
+            mask_sb_lo,
+            mask_sb_hi,
+            mask_n_sb: n_sb,
             tw_in_ring: Box::new([0.0f32; TW_RING_LEN]),
-            tw_pa_ring: Box::new([0.0f32; TW_RING_LEN]),
             tw_pos: 0,
             tw_active_cnt: 0,
-            mask_k_lo: klo,
-            mask_k_hi: khi,
-            mask_atk_slow,
-            mask_atk_fast,
-            mask_rel,
+            mask_attack_s: spec.mask_attack_s,
+            mask_attack_fast_s: spec.mask_attack_fast_s,
+            mask_release_s: spec.mask_release_s,
             mask_attack_range_db: spec.mask_attack_range_db.max(1.0),
-            mask_hop_cnt: MASK_DFT_LEN - CHUNK_MAX, // 64: hops fire at 256 + 320*k
-            mask_chunk_acc: 0,
             mask_e_db: 0.0,
-            mask_e_prev: 0.0,
-            mask_e_pre: 0.0,
+            mask_e_hyst: 0.0,
+            mask_e_fast: 0.0,
+            mask_e_slow: 0.0,
             mask_e_smooth: 0.0,
             velocity_limits_m_s: spec.velocity_limits_m_s,
             mask_energy_db: spec.mask_energy_db,
         }
     }
 
+    fn update_tweeter_gain(&mut self, vfs: f64) {
+        if self.has_tweeter_ir && self.tweeter_gain > 0.0 {
+            let ratio = vfs / self.tweeter_gain;
+            let scale = ratio * ratio;
+            for h2 in self.tw_h2.iter_mut() {
+                *h2 *= scale;
+            }
+        }
+        self.tweeter_gain = vfs;
+    }
+
     fn process_source_block(
         &mut self,
         src: &[f32],
-        dft320: &DftZop320,
-        hann320: &[f32; MASK_DFT_LEN],
+        dft640: &DftZrop640,
+        hann640: &[f32; MASK_DFT_LEN],
         mask_hann_norm: f64,
+        ms: &mut MaskScratch,
     ) {
-        const MASK_FLOOR: f64 = -200.0;
-        const HYST_DB: f64 = 10.5;
+        const MASK_FLOOR: f64 = -205.14;
+        const HYST_DB: f64 = 12.0;
         const P_REF2: f64 = 4e-10;
-        let scale_pa = 2.0 / ((MASK_DFT_LEN as f64) * mask_hann_norm * P_REF2);
 
-        let a_slow = self.mask_atk_slow;
-        let a_fast = self.mask_atk_fast;
-        let a_rel = self.mask_rel;
+        let n = src.len();
+        let dt_chunk = (n as f64) / self.sample_rate_hz;
+        let a_slow = if self.mask_attack_s > 1e-6 {
+            (-dt_chunk / self.mask_attack_s).exp()
+        } else {
+            0.0
+        };
+        let a_fast = if self.mask_attack_fast_s > 1e-7 {
+            (-dt_chunk / self.mask_attack_fast_s).exp()
+        } else {
+            0.0
+        };
+        let a_rel = if self.mask_release_s > 1e-6 {
+            (-dt_chunk / self.mask_release_s).exp()
+        } else {
+            0.0
+        };
         let rng = self.mask_attack_range_db;
-        let tw_gain = self.tweeter_gain as f32;
 
         let mut chunk_nz = false;
         for &raw in src {
             let u = if raw.is_finite() { raw } else { 0.0 };
             if u != 0.0 {
                 chunk_nz = true;
-                self.tw_active_cnt = TW_IR_LEN + MASK_DFT_LEN + CHUNK_MAX;
+                self.tw_active_cnt = MASK_DFT_LEN + CHUNK_MAX;
             }
             self.tw_in_ring[self.tw_pos] = u;
-
-            let pa = if chunk_nz || self.tw_active_cnt > 0 {
-                let p = if self.has_tweeter_ir {
-                    let start_ir = (self.tw_pos + 1).wrapping_sub(TW_IR_LEN) & TW_RING_MASK;
-                    let conv = if start_ir + TW_IR_LEN <= TW_RING_LEN {
-                        dotpr(
-                            &self.tw_in_ring[start_ir..start_ir + TW_IR_LEN],
-                            &self.tw_ir_rev[..],
-                        )
-                    } else {
-                        let p1 = TW_RING_LEN - start_ir;
-                        let a1 = dotpr(&self.tw_in_ring[start_ir..TW_RING_LEN], &self.tw_ir_rev[..p1]);
-                        let a2 = dotpr(
-                            &self.tw_in_ring[..TW_IR_LEN - p1],
-                            &self.tw_ir_rev[p1..TW_IR_LEN],
-                        );
-                        a1 + a2
-                    };
-                    conv * tw_gain
-                } else {
-                    u * self.flat_pa_per_fs
-                };
-                if !chunk_nz && self.tw_active_cnt > 0 {
-                    self.tw_active_cnt -= 1;
-                }
-                p
-            } else {
-                0.0
-            };
-
-            self.tw_pa_ring[self.tw_pos] = pa;
             self.tw_pos = (self.tw_pos + 1) & TW_RING_MASK;
-            self.mask_hop_cnt += 1;
+        }
+        if !chunk_nz && self.tw_active_cnt > 0 {
+            self.tw_active_cnt = self.tw_active_cnt.saturating_sub(n);
+        }
 
-            if self.mask_hop_cnt >= MASK_DFT_LEN {
-                self.mask_hop_cnt = 0;
-                let mut v_inst = MASK_FLOOR;
+        let mut v_inst = MASK_FLOOR;
+        if self.tw_active_cnt > 0 {
+            let base_in = self.tw_pos.wrapping_sub(MASK_WIN_LEN) & TW_RING_MASK;
+            for (k, &w) in hann640.iter().take(MASK_WIN_LEN).enumerate() {
+                let idx = (base_in + k) & TW_RING_MASK;
+                ms.windowed[k] = self.tw_in_ring[idx] * w;
+            }
+            ms.windowed[MASK_WIN_LEN..MASK_DFT_LEN].fill(0.0);
 
-                if self.tw_active_cnt > 0 {
-                    let mut in_re = [0.0f32; MASK_DFT_LEN];
-                    let in_im = [0.0f32; MASK_DFT_LEN];
-                    let mut out_re = [0.0f32; MASK_DFT_LEN];
-                    let mut out_im = [0.0f32; MASK_DFT_LEN];
-                    let base_pa = self.tw_pos.wrapping_sub(MASK_DFT_LEN) & TW_RING_MASK;
-                    for k in 0..MASK_DFT_LEN {
-                        let idx = (base_pa + k) & TW_RING_MASK;
-                        in_re[k] = self.tw_pa_ring[idx] * hann320[k];
+            ctoz(&ms.windowed, &mut ms.in_r, &mut ms.in_i);
+            dft640.execute(&ms.in_r, &ms.in_i, &mut ms.out_r, &mut ms.out_i);
+
+            // `DftZrop640` outputs 2 * X[k] (so |out[k]|^2 = 4 * |X[k]|^2).
+            // Compensate the factor of 4 directly in `scale_pa` (2.0 / 4.0 = 0.5).
+            let scale_pa = 0.5 / (mask_hann_norm * P_REF2);
+            ms.sp[0] = 1e-24;
+            let mut p_full = 0.0f64;
+            let mut l1_full = 0.0f64;
+            for k in 1..(MASK_DFT_HALF - 1) {
+                let re = ms.out_r[k] as f64;
+                let im = ms.out_i[k] as f64;
+                let pk = ((re * re + im * im) * scale_pa * self.tw_h2[k]).max(1e-24);
+                ms.sp[k] = pk;
+                p_full += pk;
+                l1_full += pk.sqrt();
+            }
+            ms.sp[MASK_DFT_HALF - 1] = 1e-24;
+
+            if p_full > 1e-22 && self.mask_n_sb > 0 {
+                let n_sb = self.mask_n_sb;
+                for s in 0..n_sb {
+                    let k0 = self.mask_sb_lo[s];
+                    let k1 = self.mask_sb_hi[s];
+                    let mut acc = 0.0f64;
+                    for &p in &ms.sp[k0..k1] {
+                        acc += p;
                     }
-                    dft320.execute(&in_re, &in_im, &mut out_re, &mut out_im);
-
-                    let mut pwr = [0.0f64; MASK_DFT_LEN / 2];
-                    let mut cnt = 0usize;
-                    let mut p_sum_all = 0.0f64;
-                    let mut log_sum = 0.0f64;
-                    for k in self.mask_k_lo..=self.mask_k_hi {
-                        let re = out_re[k] as f64;
-                        let im = out_im[k] as f64;
-                        let pk = ((re * re + im * im) * scale_pa).max(1e-24);
-                        pwr[cnt] = pk;
-                        cnt += 1;
-                        p_sum_all += pk;
-                        log_sum += pk.log10();
+                    ms.sb_val[s] = acc / ((k1 - k0) as f64);
+                }
+                // Insertion sort + exact even/odd linear-power median
+                for a in 1..n_sb {
+                    let key = ms.sb_val[a];
+                    let mut j = a;
+                    while j > 0 && ms.sb_val[j - 1] > key {
+                        ms.sb_val[j] = ms.sb_val[j - 1];
+                        j -= 1;
                     }
-                    if cnt > 0 && p_sum_all > 1e-22 {
-                        // Bottom-75% linear power sum + 0.45 * SFM tonality rejection
-                        let gmean_db = 10.0 * (log_sum / (cnt as f64));
-                        let amean_db = 10.0 * (p_sum_all / (cnt as f64)).log10();
-                        let sfm_db = gmean_db - amean_db; // <= 0 dB
-                        for a in 1..cnt {
-                            let key = pwr[a];
-                            let mut j = a;
-                            while j > 0 && pwr[j - 1] > key {
-                                pwr[j] = pwr[j - 1];
-                                j -= 1;
-                            }
-                            pwr[j] = key;
-                        }
-                        let n_keep = (cnt - (cnt / 4)).max(1);
-                        let mut p_sum_b75 = 0.0f64;
-                        for &p in &pwr[..n_keep] {
-                            p_sum_b75 += p;
-                        }
-                        let b75_lin_db = 10.0
-                            * (p_sum_b75 * ((cnt as f64) / (n_keep as f64)))
-                                .max(1e-24)
-                                .log10();
-                        v_inst = (b75_lin_db + 0.45 * sfm_db + 13.85).max(MASK_FLOOR);
-                    }
+                    ms.sb_val[j] = key;
                 }
-
-                // Exact 2-state adaptive attack + 10.5 dB deadband release
-                let mut e_slow = self.mask_e_pre;
-                if v_inst > self.mask_e_smooth {
-                    let delta = v_inst - e_slow;
-                    let u_blend = if delta > 0.0 {
-                        (delta / rng).min(1.0)
-                    } else {
-                        0.0
-                    };
-                    let a_eff = a_slow + u_blend * (a_fast - a_slow);
-                    self.mask_e_smooth = a_eff * self.mask_e_smooth + (1.0 - a_eff) * v_inst;
-                } else if v_inst < self.mask_e_smooth - HYST_DB {
-                    let target = v_inst + HYST_DB;
-                    self.mask_e_smooth = a_rel * self.mask_e_smooth + (1.0 - a_rel) * target;
-                }
-                if v_inst > e_slow {
-                    e_slow = a_slow * e_slow + (1.0 - a_slow) * v_inst;
-                } else if v_inst < e_slow - HYST_DB {
-                    let target = v_inst + HYST_DB;
-                    e_slow = a_rel * e_slow + (1.0 - a_rel) * target;
-                }
-                self.mask_e_pre = e_slow;
+                let med_p = if (n_sb & 1) != 0 {
+                    ms.sb_val[n_sb / 2]
+                } else {
+                    0.5 * (ms.sb_val[n_sb / 2 - 1] + ms.sb_val[n_sb / 2])
+                };
+                let med_db = 10.0 * med_p.max(1e-24).log10();
+                let l2_l1 = (p_full.sqrt() / l1_full.max(1e-30)).min(0.2782);
+                v_inst = (med_db - 71.5 * l2_l1 + 9.92).max(MASK_FLOOR);
             }
         }
 
-        // 1-chunk (256-sample) aligned E_mask delay for woofer lookahead, invariant to sub-block size
-        self.mask_chunk_acc += src.len();
-        while self.mask_chunk_acc >= CHUNK_MAX {
-            self.mask_chunk_acc -= CHUNK_MAX;
-            self.mask_e_db = self.mask_e_prev;
-            self.mask_e_prev = self.mask_e_smooth;
+        // 1) Zero-latency asymmetric deadband hysteresis (+3.0 dB up-jump, -12.0 dB down-track)
+        let mut vh = self.mask_e_hyst;
+        if v_inst > vh + 3.0 {
+            vh = v_inst;
+        } else if v_inst < vh - HYST_DB {
+            vh = v_inst + HYST_DB;
         }
+        self.mask_e_hyst = vh;
+
+        // 2) Update fast (symmetric LPF) & slow (asymmetric) references BEFORE output
+        let ef = a_fast * self.mask_e_fast + (1.0 - a_fast) * vh;
+        let es = if vh > self.mask_e_slow {
+            a_slow * self.mask_e_slow + (1.0 - a_slow) * vh
+        } else {
+            a_rel * self.mask_e_slow + (1.0 - a_rel) * vh
+        };
+        self.mask_e_fast = ef;
+        self.mask_e_slow = es;
+
+        // 3) Adaptive attack alpha lerp driven by (e_fast - e_slow) / MaskAttackRange
+        let u_atk = ((ef - es) / rng).clamp(0.0, 1.0);
+        let a_eff = a_slow + u_atk * (a_fast - a_slow);
+        let eo = if vh > self.mask_e_smooth {
+            a_eff * self.mask_e_smooth + (1.0 - a_eff) * vh
+        } else {
+            a_rel * self.mask_e_smooth + (1.0 - a_rel) * vh
+        };
+        self.mask_e_smooth = eo;
+        self.mask_e_db = eo;
     }
 
     #[inline]
-    fn eval_masked_vlim(&self) -> f64 {
-        let e_db = self.mask_e_db;
+    fn eval_masked_vlim(&self, e_db: f64) -> f64 {
         let me = &self.mask_energy_db;
         let vl = &self.velocity_limits_m_s;
         if vl[1] < vl[0] || vl[2] < vl[1] {
@@ -340,11 +418,10 @@ impl MaskingDetector {
         } else if e_db <= me[2] {
             let t = (e_db - me[1]) / (me[2] - me[1]).max(1e-6);
             vl[1] + t * (vl[2] - vl[1])
-        } else if e_db < me[3] {
+        } else {
+            // Linear continuation past ME3 with same (ME2->ME3) slope to 2.0 m/s
             let t = (e_db - me[2]) / (me[3] - me[2]).max(1e-6);
             vl[2] + t * (2.0_f64.max(vl[2]) - vl[2])
-        } else {
-            1e9
         }
     }
 }
@@ -532,12 +609,20 @@ struct LsmMechChannel {
     band_delay: Box<[[f32; DELAY_RING]; N_BANDS]>,
     band_delay_pos: usize,
 
-    // Bilinear Thiele-Small velocity & displacement predictors
+    // Bilinear Thiele-Small velocity & displacement predictors (pre-limiter)
     hv_bq: Bq64,
     hx_bq: Bq64,
+    // Post-limiter actual-output state for exact ZIR + ZSR lookahead decomposition
+    hv_out_bq: Bq64,
+    hx_out_bq: Bq64,
 
     // Optional cross-channel psychoacoustic masking detector
     masker: Option<MaskingDetector>,
+
+    // Previous chunk's velocity limit, peak velocity, and 192-sample delayed v_lim profile
+    v_lim_prev: f64,
+    v_peak_prev: f64,
+    v_lim_delay: [f64; POST_DELAY],
 
     // Per-band smoothed gain state
     g_cur: [f64; N_BANDS],
@@ -546,12 +631,6 @@ struct LsmMechChannel {
     ramp_pos: [isize; N_BANDS],
     active_mech: bool,
 
-    // Previous chunk overlap window [b*256+48 .. b*256+159] (112 samples)
-    prev_v_win: Box<[[f32; OV_LEN]; N_BANDS]>,
-    prev_x_win: Box<[[f32; OV_LEN]; N_BANDS]>,
-    has_prev_v: bool,
-    has_prev_x: bool,
-
     // Per-chunk scratch (pre-allocated)
     u_band: Box<[[f32; CHUNK_MAX]; N_BANDS]>,
     bypass_out: Box<[f32; CHUNK_MAX]>,
@@ -559,7 +638,6 @@ struct LsmMechChannel {
     pending_pre_active: bool,
     pending_any_cut: bool,
     pending_g_tgt: [f64; N_BANDS],
-    pending_g_min_floor: [f64; N_BANDS],
     pending_telem: LsmChannelTelemetry,
 }
 
@@ -592,6 +670,11 @@ impl LsmMechChannel {
             MaskingDetector::new(m, src_vfs, fs)
         });
 
+        let init_v_lim = masker
+            .as_ref()
+            .map(|m| m.velocity_limits_m_s[0])
+            .unwrap_or(spec.mechanical.velocity_limit_m_s);
+
         let mut ch = Self {
             fast_link_group: spec.link_group,
             sample_rate_hz: fs,
@@ -623,23 +706,23 @@ impl LsmMechChannel {
             band_delay_pos: 0,
             hv_bq: Bq64::zero(),
             hx_bq: Bq64::zero(),
+            hv_out_bq: Bq64::zero(),
+            hx_out_bq: Bq64::zero(),
             masker,
+            v_lim_prev: init_v_lim,
+            v_peak_prev: 0.0,
+            v_lim_delay: [init_v_lim; POST_DELAY],
             g_cur: [1.0; N_BANDS],
             g_ramp_start: [1.0; N_BANDS],
             g_ramp_target: [1.0; N_BANDS],
             ramp_pos: [-1; N_BANDS],
             active_mech: false,
-            prev_v_win: Box::new([[0.0f32; OV_LEN]; N_BANDS]),
-            prev_x_win: Box::new([[0.0f32; OV_LEN]; N_BANDS]),
-            has_prev_v: false,
-            has_prev_x: false,
             u_band: Box::new([[0.0f32; CHUNK_MAX]; N_BANDS]),
             bypass_out: Box::new([0.0f32; CHUNK_MAX]),
             pending_need_analysis: false,
             pending_pre_active: false,
             pending_any_cut: false,
             pending_g_tgt: [1.0; N_BANDS],
-            pending_g_min_floor: [0.0; N_BANDS],
             pending_telem: LsmChannelTelemetry {
                 fast_gain: 1.0,
                 vel_gain: 1.0,
@@ -671,6 +754,11 @@ impl LsmMechChannel {
         self.hv_bq.b2 = -bv0;
         self.hv_bq.a1 = a1;
         self.hv_bq.a2 = a2;
+        self.hv_out_bq.b0 = bv0;
+        self.hv_out_bq.b1 = 0.0;
+        self.hv_out_bq.b2 = -bv0;
+        self.hv_out_bq.a1 = a1;
+        self.hv_out_bq.a2 = a2;
 
         let bx0 = g0 / a0;
         self.hx_bq.b0 = bx0;
@@ -678,6 +766,11 @@ impl LsmMechChannel {
         self.hx_bq.b2 = bx0;
         self.hx_bq.a1 = a1;
         self.hx_bq.a2 = a2;
+        self.hx_out_bq.b0 = bx0;
+        self.hx_out_bq.b1 = 2.0 * bx0;
+        self.hx_out_bq.b2 = bx0;
+        self.hx_out_bq.a1 = a1;
+        self.hx_out_bq.a2 = a2;
     }
 
     fn update_closed_loop_rdc(&mut self, r_live_ohms: f64) {
@@ -700,8 +793,12 @@ impl LsmMechChannel {
 #[derive(Debug)]
 struct LsmScratch {
     u_win: [[f32; UWIN_MAX]; N_BANDS],
-    v_win: [[f32; MWIN_MAX]; N_BANDS],
-    x_win: [[f32; MWIN_MAX]; N_BANDS],
+    v_win: [[f32; UWIN_MAX]; N_BANDS],
+    x_win: [[f32; UWIN_MAX]; N_BANDS],
+    v_zir: [f64; UWIN_MAX],
+    x_zir: [f64; UWIN_MAX],
+    v_lim_win: [f64; UWIN_MAX],
+    mask: MaskScratch,
 }
 
 /// Multi-channel `lsm2` 5-band mechanical limiting & psychoacoustic masking engine.
@@ -711,8 +808,8 @@ pub struct LsmMechEngine {
     ramp_lut: [f64; ATTACK_LEN],
     alpha_rel_fast: f64,
     alpha_rel_low: f64,
-    dft320: DftZop320,
-    hann320: [f32; MASK_DFT_LEN],
+    dft640: DftZrop640,
+    hann640: [f32; MASK_DFT_LEN],
     mask_hann_norm: f64,
     scratch: Box<LsmScratch>,
 }
@@ -728,14 +825,14 @@ impl LsmMechEngine {
         let ln100 = 100.0_f64.ln();
         let fast_rel_ms = config.fast_release_ms.max(0.1);
         let low_rel_ms = config.fast_release_ms.clamp(0.1, 100.0);
-        let alpha_rel_fast = (-ln100 / (fast_rel_ms * 1e-3 * fs)).exp();
-        let alpha_rel_low = (-ln100 / (low_rel_ms * 1e-3 * fs)).exp();
+        let alpha_rel_fast = (1.0 - ln100 / (fast_rel_ms * 1e-3 * fs)).max(0.0);
+        let alpha_rel_low = (1.0 - ln100 / (low_rel_ms * 1e-3 * fs)).max(0.0);
 
-        let dft320 = DftZop320::new_forward();
-        let mut hann320 = [0.0f32; MASK_DFT_LEN];
+        let dft640 = DftZrop640::new_forward();
+        let mut hann640 = [0.0f32; MASK_DFT_LEN];
         let mut mask_hann_norm = 0.0f64;
-        for (i, slot) in hann320.iter_mut().enumerate() {
-            let w = (0.5 * (1.0 - (2.0 * PI * (i as f64) / (MASK_DFT_LEN as f64)).cos())) as f32;
+        for (i, slot) in hann640.iter_mut().take(MASK_WIN_LEN).enumerate() {
+            let w = (0.5 * (1.0 - (2.0 * PI * (i as f64) / (MASK_WIN_LEN as f64)).cos())) as f32;
             *slot = w;
             mask_hann_norm += (w as f64) * (w as f64);
         }
@@ -751,13 +848,17 @@ impl LsmMechEngine {
             ramp_lut,
             alpha_rel_fast,
             alpha_rel_low,
-            dft320,
-            hann320,
+            dft640,
+            hann640,
             mask_hann_norm,
             scratch: Box::new(LsmScratch {
                 u_win: [[0.0f32; UWIN_MAX]; N_BANDS],
-                v_win: [[0.0f32; MWIN_MAX]; N_BANDS],
-                x_win: [[0.0f32; MWIN_MAX]; N_BANDS],
+                v_win: [[0.0f32; UWIN_MAX]; N_BANDS],
+                x_win: [[0.0f32; UWIN_MAX]; N_BANDS],
+                v_zir: [0.0f64; UWIN_MAX],
+                x_zir: [0.0f64; UWIN_MAX],
+                v_lim_win: [0.0f64; UWIN_MAX],
+                mask: MaskScratch::new(),
             }),
         }
     }
@@ -802,7 +903,7 @@ impl LsmMechEngine {
             if let Some(masker) = &mut ch.masker
                 && masker.source_channel == ch_idx
             {
-                masker.tweeter_gain = vfs;
+                masker.update_tweeter_gain(vfs);
             }
         }
     }
@@ -863,16 +964,31 @@ impl LsmMechEngine {
                 let src_slice = &audio[src_idx][offset..offset + n];
                 masker.process_source_block(
                     src_slice,
-                    &self.dft320,
-                    &self.hann320,
+                    &self.dft640,
+                    &self.hann640,
                     self.mask_hann_norm,
+                    &mut self.scratch.mask,
                 );
             }
         }
 
-        // Step B1: Per-channel mechanical peak pre-check, 5-band FIR analysis, and sequential
-        //          Vel -> Disp -> Peak iterative worst-peak water-filling.
+        // Multi-tweeter max(E_mask) combination across all active tweeter maskers
+        // (exact match to Apple's cross-channel max over bandwidth==2 channels, while also
+        // working cleanly for 2ch woofer+tweeter setups with a single masker).
+        let mut max_mask_e_db = -200.0_f64;
+        for cs in &self.channels {
+            if let Some(masker) = &cs.masker
+                && masker.mask_e_db > max_mask_e_db
+            {
+                max_mask_e_db = masker.mask_e_db;
+            }
+        }
+
+        // Step B1: Per-channel mechanical peak pre-check, 5-band FIR analysis, exact ZIR + ZSR
+        //          lookahead decomposition, and sequential Vel -> Disp -> Peak water-filling.
         let mut any_fast_linked = false;
+        let alpha_rel_fast = self.alpha_rel_fast;
+        let alpha_rel_low = self.alpha_rel_low;
         let scratch = &mut *self.scratch;
 
         for (c, cs) in self.channels.iter_mut().enumerate() {
@@ -884,21 +1000,46 @@ impl LsmMechEngine {
             let eff_disp = cs.eff_disp_limit;
             let g_vel_min = cs.g_vel_min;
 
-            let v_lim = if cs.control_velocity {
+            let v_lim_raw = if cs.control_velocity {
                 match &cs.masker {
-                    Some(masker) => masker.eval_masked_vlim(),
+                    Some(masker) => masker.eval_masked_vlim(max_mask_e_db),
                     None => cs.vel_limit_base,
                 }
             } else {
                 1e9
             };
 
+            // Per-sample velocity limit profile across u_win[0 .. POST_DELAY + n]:
+            // On falling v_lim (v_lim_raw < v_lim_prev), ramp linearly from
+            // v_start = max(v_lim_raw, 0.25 * (v_lim_prev - v1), v1) (where v1 = min(v_peak_prev, v_lim_prev))
+            // down to v_lim_raw over [POST_DELAY .. POST_DELAY + n).
+            let n_uwin = POST_DELAY + n;
+            scratch.v_lim_win[..POST_DELAY].copy_from_slice(&cs.v_lim_delay);
+            if cs.control_velocity && v_lim_raw < cs.v_lim_prev {
+                let v1 = cs.v_peak_prev.min(cs.v_lim_prev);
+                let v_start = v_lim_raw.max(0.25 * (cs.v_lim_prev - v1)).max(v1);
+                let inv_n = 1.0 / (n.max(1) as f64);
+                for i in 0..n {
+                    let frac = (i as f64) * inv_n;
+                    scratch.v_lim_win[POST_DELAY + i] = v_start + frac * (v_lim_raw - v_start);
+                }
+            } else {
+                scratch.v_lim_win[POST_DELAY..n_uwin].fill(v_lim_raw);
+            }
+            let mut v_lim_min = v_lim_raw;
+            for &vl in &scratch.v_lim_win[..n_uwin] {
+                if vl < v_lim_min {
+                    v_lim_min = vl;
+                }
+            }
+
             // Quick peak pre-check over latency-aligned analysis window [0 .. POST_DELAY + n)
             let mut max_u_win = 0.0f64;
+            let mut max_v_full = 0.0f64;
             let mut max_v_win = 0.0f64;
             let mut max_x_win = 0.0f64;
             let start_ring = cs.ring_pos.wrapping_sub(n) & RING_MASK;
-            for offset_i in 0..(POST_DELAY + n) {
+            for offset_i in 0..n_uwin {
                 let center_idx = start_ring
                     .wrapping_add(offset_i)
                     .wrapping_sub(POST_DELAY + FB_HALF)
@@ -907,8 +1048,11 @@ impl LsmMechEngine {
                 if au > max_u_win {
                     max_u_win = au;
                 }
+                let av = (cs.v_ring[center_idx] as f64).abs();
+                if av > max_v_full {
+                    max_v_full = av;
+                }
                 if offset_i >= POST_DELAY - 32 {
-                    let av = (cs.v_ring[center_idx] as f64).abs();
                     if av > max_v_win {
                         max_v_win = av;
                     }
@@ -926,8 +1070,8 @@ impl LsmMechEngine {
             } else {
                 0.0
             };
-            let peak_v_ratio = if cs.control_velocity && v_lim.is_finite() && v_lim > 0.0 {
-                (max_v_win * g_slow_p) / v_lim
+            let peak_v_ratio = if cs.control_velocity && v_lim_min.is_finite() && v_lim_min > 0.0 {
+                (max_v_win * g_slow_p) / v_lim_min
             } else {
                 0.0
             };
@@ -938,15 +1082,14 @@ impl LsmMechEngine {
             // already keeps peaks below limit, mechanical limiter does not wake up unnecessarily).
             let trig_pk = cs.control_sample_peak && (max_u_win * g_slow_p > eff_amp);
             let trig_vel =
-                cs.control_velocity && (max_v_win * g_slow_p > 0.50 * v_lim || cs.has_prev_v);
+                cs.control_velocity && (max_v_win * g_slow_p > 0.95 * v_lim_min || cs.active_mech);
             let trig_dsp =
-                cs.control_displacement && (max_x_win * g_slow_p > 0.85 * eff_disp || cs.has_prev_x);
+                cs.control_displacement && (max_x_win * g_slow_p > 0.95 * eff_disp || cs.active_mech);
 
             let pre_active = cs.active_mech;
             let need_analysis = pre_active || trig_pk || trig_vel || trig_dsp;
 
             let mut g_tgt = [1.0f64; N_BANDS];
-            let mut g_min_floor = [0.0f64; N_BANDS];
             let mut any_cut = false;
 
             if need_analysis {
@@ -961,10 +1104,6 @@ impl LsmMechEngine {
                         }
                     }
                 }
-
-                let n_uwin = POST_DELAY + n;
-                let pre = FB_HALF; // 160-sample AttackTime pre-roll
-                let n_mwin = n_uwin - pre; // 32 + n
 
                 for b in 0..N_BANDS {
                     for k in 0..POST_DELAY {
@@ -981,48 +1120,80 @@ impl LsmMechEngine {
                     }
                 }
 
-                let ov_len = if n == CHUNK_MAX { OV_LEN } else { 0 };
+                let v_start = if n_uwin > 48 { 48 } else { 0 };
                 let fixed_none = [false; N_BANDS];
                 let gmin_zero = [0.0f64; N_BANDS];
 
-                // 1) Velocity water-filling (unclamped solve -> floor + IgnoreLow/High -> 2.0*v_lim overflow)
+                // Exact ZIR + ZSR velocity decomposition over u_win[0..n_uwin]
                 if trig_vel {
                     let vfs_c = cs.volts_full_scale;
                     let vb0 = cs.hv_bq.b0;
                     let vb2 = cs.hv_bq.b2;
                     let va1 = cs.hv_bq.a1;
                     let va2 = cs.hv_bq.a2;
-                    let off = if cs.has_prev_v && ov_len > 0 { ov_len } else { 0 };
-                    let n_vchk = off + n_mwin;
 
+                    // ZIR from post-limiter output state at start of chunk:
+                    // active on transition window [48..159], zero for i >= 160.
+                    let mut z1 = cs.hv_out_bq.z1;
+                    let mut z2 = cs.hv_out_bq.z2;
+                    for i in 0..n_uwin {
+                        let y = z1;
+                        z1 = -va1 * y + z2;
+                        z2 = -va2 * y;
+                        scratch.v_zir[i] = if i < 160 { y } else { 0.0 };
+                    }
+                    // ZSR per band from zero initial state on u_win[b][0..n_uwin]
                     for b in 0..N_BANDS {
-                        if off > 0 {
-                            scratch.v_win[b][..off].copy_from_slice(&cs.prev_v_win[b][..off]);
-                        }
-                        let mut z1 = 0.0f64;
-                        let mut z2 = 0.0f64;
+                        let mut bz1 = 0.0f64;
+                        let mut bz2 = 0.0f64;
                         for i in 0..n_uwin {
                             let vv = (scratch.u_win[b][i] as f64) * vfs_c;
-                            let y = vb0 * vv + z1;
-                            z1 = -va1 * y + z2;
-                            z2 = vb2 * vv - va2 * y;
-                            if i >= pre {
-                                scratch.v_win[b][off + (i - pre)] = y as f32;
-                            }
-                        }
-                        if ov_len > 0 && n_mwin >= CHUNK_MAX {
-                            cs.prev_v_win[b][..ov_len]
-                                .copy_from_slice(&scratch.v_win[b][off + 144..off + 144 + ov_len]);
+                            let y = vb0 * vv + bz1;
+                            bz1 = -va1 * y + bz2;
+                            bz2 = vb2 * vv - va2 * y;
+                            scratch.v_win[b][i] = y as f32;
                         }
                     }
-                    cs.has_prev_v = ov_len > 0 && max_v_win * g_slow_p > 0.50 * v_lim;
+                }
 
+                // Exact ZIR + ZSR displacement decomposition over u_win[0..n_uwin]
+                if trig_dsp {
+                    let vfs_c = cs.volts_full_scale;
+                    let xb0 = cs.hx_bq.b0;
+                    let xb1 = cs.hx_bq.b1;
+                    let xb2 = cs.hx_bq.b2;
+                    let xa1 = cs.hx_bq.a1;
+                    let xa2 = cs.hx_bq.a2;
+
+                    let mut z1 = cs.hx_out_bq.z1;
+                    let mut z2 = cs.hx_out_bq.z2;
+                    for i in 0..n_uwin {
+                        let y = z1;
+                        z1 = -xa1 * y + z2;
+                        z2 = -xa2 * y;
+                        scratch.x_zir[i] = y;
+                    }
+                    for b in 0..N_BANDS {
+                        let mut bz1 = 0.0f64;
+                        let mut bz2 = 0.0f64;
+                        for i in 0..n_uwin {
+                            let vv = (scratch.u_win[b][i] as f64) * vfs_c;
+                            let y = xb0 * vv + bz1;
+                            bz1 = xb1 * vv - xa1 * y + bz2;
+                            bz2 = xb2 * vv - xa2 * y;
+                            scratch.x_win[b][i] = y as f32;
+                        }
+                    }
+                }
+
+                // 1) Iterative worst-peak water-filling for Velocity (Pass-1 + Pass-2 coupling)
+                if trig_vel {
                     let mut gv_acc = g_tgt;
-                    for iter in 0..12 {
+                    for iter in 0..64 {
                         let mut worst_val = 0.0f64;
-                        let mut worst_i = 0usize;
-                        for i in 0..n_vchk {
-                            let mut s = 0.0f64;
+                        let mut worst_i = v_start;
+                        for i in v_start..n_uwin {
+                            let mut s = scratch.v_zir[i];
                             for (gb, vb) in gv_acc.iter().zip(scratch.v_win.iter()) {
                                 s += gb * (vb[i] as f64);
                             }
@@ -1032,11 +1203,12 @@ impl LsmMechEngine {
                                 worst_i = i;
                             }
                         }
-                        let thresh = if iter == 0 { 0.95 } else { 0.999_999 } * v_lim;
-                        if worst_val <= thresh {
+                        let vl_i = scratch.v_lim_win[worst_i];
+                        let worst_ratio = worst_val / vl_i;
+                        if worst_ratio <= if iter == 0 { 0.95 } else { 0.999_999 } {
                             break;
                         }
-                        let mut s = 0.0f64;
+                        let mut s = scratch.v_zir[worst_i];
                         for (gb, vb) in gv_acc.iter().zip(scratch.v_win.iter()) {
                             s += gb * (vb[worst_i] as f64);
                         }
@@ -1047,13 +1219,13 @@ impl LsmMechEngine {
                         {
                             *cb_slot = sgn * gb * (vb[worst_i] as f64);
                         }
-                        let x_norm = worst_val / v_lim;
-                        let l_soft = if iter == 0 && x_norm > 0.95 {
-                            v_lim * (1.0 - 0.05 * (-20.0 * (x_norm - 0.95)).exp())
+                        let l_soft = if iter == 0 && worst_ratio > 0.95 {
+                            vl_i * (1.0 - 0.05 * (-20.0 * (worst_ratio - 0.95)).exp())
                         } else {
-                            v_lim
+                            vl_i
                         };
-                        let gd = waterfill_solve(&cb, &fixed_none, l_soft, &gmin_zero);
+                        let l_bands = (l_soft - sgn * scratch.v_zir[worst_i]).max(0.0);
+                        let gd = waterfill_solve(&cb, &fixed_none, l_bands, &gmin_zero);
                         let mut changed = false;
                         for (gb, &d) in gv_acc.iter_mut().zip(gd.iter()) {
                             let ng = *gb * d;
@@ -1067,89 +1239,107 @@ impl LsmMechEngine {
                         }
                     }
 
-                    // Post-solve MaxVelocityAttenuation floor, IgnoreLow/High, and 2.0*v_lim overflow rule
-                    let mut n_clamped = 0usize;
+                    // Pass-2 upper-bounded releasing-band coupling (g_cur < -3 dB of Pass-1 gv_acc)
+                    let mut is_rel = [false; N_BANDS];
+                    let mut g_rel_cap = [1.0f64; N_BANDS];
+                    let mut gv_p2 = [1.0f64; N_BANDS];
+                    let mut n_fix = 0usize;
+                    for b in 0..N_BANDS {
+                        if cs.g_cur[b] < PASS2_REL_THRESH * gv_acc[b] {
+                            let al = if b == 0 { alpha_rel_low } else { alpha_rel_fast };
+                            let al_n = al.powi(n as i32);
+                            let g_rel_end = gv_acc[b] - al_n * (gv_acc[b] - cs.g_cur[b]);
+                            is_rel[b] = true;
+                            g_rel_cap[b] = g_rel_end;
+                            gv_p2[b] = g_rel_end;
+                            n_fix += 1;
+                        } else {
+                            g_rel_cap[b] = g_tgt[b];
+                            gv_p2[b] = g_tgt[b];
+                        }
+                    }
+                    if n_fix > 0 {
+                        for iter in 0..64 {
+                            let mut worst_val = 0.0f64;
+                            let mut worst_i = v_start;
+                            for i in v_start..n_uwin {
+                                let mut s = scratch.v_zir[i];
+                                for (gb, vb) in gv_p2.iter().zip(scratch.v_win.iter()) {
+                                    s += gb * (vb[i] as f64);
+                                }
+                                let av = s.abs();
+                                if av > worst_val {
+                                    worst_val = av;
+                                    worst_i = i;
+                                }
+                            }
+                            let vl_i = scratch.v_lim_win[worst_i];
+                            let worst_ratio = worst_val / vl_i;
+                            if worst_ratio <= if iter == 0 { 0.95 } else { 0.999_999 } {
+                                break;
+                            }
+                            let mut s = scratch.v_zir[worst_i];
+                            for (gb, vb) in gv_p2.iter().zip(scratch.v_win.iter()) {
+                                s += gb * (vb[worst_i] as f64);
+                            }
+                            let sgn = if s >= 0.0 { 1.0 } else { -1.0 };
+                            let mut cb = [0.0f64; N_BANDS];
+                            for ((cb_slot, &gb), vb) in
+                                cb.iter_mut().zip(gv_p2.iter()).zip(scratch.v_win.iter())
+                            {
+                                *cb_slot = sgn * gb * (vb[worst_i] as f64);
+                            }
+                            let l_soft = if iter == 0 && worst_ratio > 0.95 {
+                                vl_i * (1.0 - 0.05 * (-20.0 * (worst_ratio - 0.95)).exp())
+                            } else {
+                                vl_i
+                            };
+                            let l_bands = (l_soft - sgn * scratch.v_zir[worst_i]).max(0.0);
+                            let gd = waterfill_solve(&cb, &fixed_none, l_bands, &gmin_zero);
+                            let mut changed = false;
+                            for (gb, &d) in gv_p2.iter_mut().zip(gd.iter()) {
+                                let ng = *gb * d;
+                                if ng < *gb - 1e-8 {
+                                    changed = true;
+                                }
+                                *gb = ng;
+                            }
+                            if !changed {
+                                break;
+                            }
+                        }
+                        for b in 0..N_BANDS {
+                            if !is_rel[b] || gv_p2[b] < g_rel_cap[b] - 1e-8 {
+                                gv_acc[b] = gv_p2[b];
+                            }
+                        }
+                    }
+
+                    // Post-solve VelocityIgnoreLowBand / IgnoreHighBand and MaxVelocityAttenuation floor
                     for (b, gb) in gv_acc.iter_mut().enumerate() {
                         if (b == 0 && cs.vel_ignore_low) || (b == N_BANDS - 1 && cs.vel_ignore_high)
                         {
                             *gb = 1.0;
-                        } else if *gb <= g_vel_min + 1e-9 {
+                        } else if *gb < g_vel_min {
                             *gb = g_vel_min;
-                            n_clamped += 1;
-                        }
-                    }
-                    if n_clamped <= 1 {
-                        let mut res_v_peak = 0.0f64;
-                        for i in 0..n_vchk {
-                            let mut s = 0.0f64;
-                            for (gb, vb) in gv_acc.iter().zip(scratch.v_win.iter()) {
-                                s += gb * (vb[i] as f64);
-                            }
-                            let av = s.abs();
-                            if av > res_v_peak {
-                                res_v_peak = av;
-                            }
-                        }
-                        if res_v_peak > 2.0 * v_lim {
-                            for (b, gb) in gv_acc.iter_mut().enumerate() {
-                                if !((b == 0 && cs.vel_ignore_low)
-                                    || (b == N_BANDS - 1 && cs.vel_ignore_high))
-                                {
-                                    *gb = g_vel_min;
-                                }
-                            }
                         }
                     }
                     for b in 0..N_BANDS {
                         if gv_acc[b] < g_tgt[b] {
                             g_tgt[b] = gv_acc[b];
-                            g_min_floor[b] = g_vel_min;
                             any_cut = true;
                         }
                     }
-                } else {
-                    cs.has_prev_v = false;
                 }
 
-                // 2) Displacement water-filling (cascaded on g_tgt)
+                // 2) Iterative worst-peak water-filling for Displacement (cascaded on g_tgt)
                 if trig_dsp {
-                    let vfs_c = cs.volts_full_scale;
-                    let xb0 = cs.hx_bq.b0;
-                    let xb1 = cs.hx_bq.b1;
-                    let xb2 = cs.hx_bq.b2;
-                    let xa1 = cs.hx_bq.a1;
-                    let xa2 = cs.hx_bq.a2;
-                    let off = if cs.has_prev_x && ov_len > 0 { ov_len } else { 0 };
-                    let n_xchk = off + n_mwin;
-
-                    for b in 0..N_BANDS {
-                        if off > 0 {
-                            scratch.x_win[b][..off].copy_from_slice(&cs.prev_x_win[b][..off]);
-                        }
-                        let mut z1 = 0.0f64;
-                        let mut z2 = 0.0f64;
-                        for i in 0..n_uwin {
-                            let vv = (scratch.u_win[b][i] as f64) * vfs_c;
-                            let y = xb0 * vv + z1;
-                            z1 = xb1 * vv - xa1 * y + z2;
-                            z2 = xb2 * vv - xa2 * y;
-                            if i >= pre {
-                                scratch.x_win[b][off + (i - pre)] = y as f32;
-                            }
-                        }
-                        if ov_len > 0 && n_mwin >= CHUNK_MAX {
-                            cs.prev_x_win[b][..ov_len]
-                                .copy_from_slice(&scratch.x_win[b][off + 144..off + 144 + ov_len]);
-                        }
-                    }
-                    cs.has_prev_x = ov_len > 0 && max_x_win * g_slow_p > 0.85 * eff_disp;
-
                     let mut gx_acc = g_tgt;
-                    for iter in 0..12 {
+                    for iter in 0..64 {
                         let mut worst_val = 0.0f64;
-                        let mut worst_i = 0usize;
-                        for i in 0..n_xchk {
-                            let mut s = 0.0f64;
+                        let mut worst_i = v_start;
+                        for i in v_start..n_uwin {
+                            let mut s = scratch.x_zir[i];
                             for (gb, xb) in gx_acc.iter().zip(scratch.x_win.iter()) {
                                 s += gb * (xb[i] as f64);
                             }
@@ -1163,7 +1353,7 @@ impl LsmMechEngine {
                         if worst_val <= thresh {
                             break;
                         }
-                        let mut s = 0.0f64;
+                        let mut s = scratch.x_zir[worst_i];
                         for (gb, xb) in gx_acc.iter().zip(scratch.x_win.iter()) {
                             s += gb * (xb[worst_i] as f64);
                         }
@@ -1180,26 +1370,32 @@ impl LsmMechEngine {
                         } else {
                             eff_disp
                         };
-                        let gd = waterfill_solve(&cb, &fixed_none, l_soft, &gmin_zero);
+                        let l_bands = (l_soft - sgn * scratch.x_zir[worst_i]).max(0.0);
+                        let gd = waterfill_solve(&cb, &fixed_none, l_bands, &gmin_zero);
+                        let mut changed = false;
                         for (gb, &d) in gx_acc.iter_mut().zip(gd.iter()) {
-                            *gb *= d;
+                            let ng = *gb * d;
+                            if ng < *gb - 1e-8 {
+                                changed = true;
+                            }
+                            *gb = ng;
                         }
                         any_cut = true;
+                        if !changed {
+                            break;
+                        }
                     }
                     for b in 0..N_BANDS {
                         if gx_acc[b] < g_tgt[b] {
                             g_tgt[b] = gx_acc[b];
-                            g_min_floor[b] = 0.0;
                         }
                     }
-                } else {
-                    cs.has_prev_x = false;
                 }
 
-                // 3) SamplePeak water-filling over u_win[0..n_uwin] (cascaded on g_tgt)
+                // 3) Iterative worst-peak water-filling for SamplePeak over u_win[0..n_uwin] (cascaded)
                 if trig_pk {
                     let mut gp_acc = g_tgt;
-                    for _ in 0..12 {
+                    for _ in 0..64 {
                         let mut worst_val = 0.0f64;
                         let mut worst_i = 0usize;
                         for i in 0..n_uwin {
@@ -1228,25 +1424,105 @@ impl LsmMechEngine {
                             *cb_slot = sgn * gb * (ub[worst_i] as f64);
                         }
                         let gd = waterfill_solve(&cb, &fixed_none, eff_amp, &gmin_zero);
+                        let mut changed = false;
                         for (gb, &d) in gp_acc.iter_mut().zip(gd.iter()) {
-                            *gb *= d;
+                            let ng = *gb * d;
+                            if ng < *gb - 1e-8 {
+                                changed = true;
+                            }
+                            *gb = ng;
                         }
                         any_cut = true;
+                        if !changed {
+                            break;
+                        }
                     }
+
+                    // Pass-2 releasing-band coupling for SamplePeak (g_cur < -3 dB of gp_acc)
+                    let mut fixed_rel = [false; N_BANDS];
+                    let mut gp_p2 = [1.0f64; N_BANDS];
+                    let mut n_fix = 0usize;
+                    for b in 0..N_BANDS {
+                        if cs.g_cur[b] < PASS2_REL_THRESH * gp_acc[b] {
+                            let al = if b == 0 { alpha_rel_low } else { alpha_rel_fast };
+                            let al_n = al.powi(n as i32);
+                            let g_rel_end = gp_acc[b] - al_n * (gp_acc[b] - cs.g_cur[b]);
+                            fixed_rel[b] = true;
+                            gp_p2[b] = g_rel_end;
+                            n_fix += 1;
+                        } else {
+                            gp_p2[b] = g_tgt[b];
+                        }
+                    }
+                    if n_fix > 0 && n_fix < N_BANDS {
+                        for _ in 0..64 {
+                            let mut worst_val = 0.0f64;
+                            let mut worst_i = 0usize;
+                            for i in 0..n_uwin {
+                                let mut s = 0.0f64;
+                                for (gb, ub) in gp_p2.iter().zip(scratch.u_win.iter()) {
+                                    s += gb * (ub[i] as f64);
+                                }
+                                let au = s.abs();
+                                if au > worst_val {
+                                    worst_val = au;
+                                    worst_i = i;
+                                }
+                            }
+                            if worst_val <= eff_amp * (1.0 + 1e-7) {
+                                break;
+                            }
+                            let mut s = 0.0f64;
+                            for (gb, ub) in gp_p2.iter().zip(scratch.u_win.iter()) {
+                                s += gb * (ub[worst_i] as f64);
+                            }
+                            let sgn = if s >= 0.0 { 1.0 } else { -1.0 };
+                            let mut cb = [0.0f64; N_BANDS];
+                            for ((cb_slot, &gb), ub) in
+                                cb.iter_mut().zip(gp_p2.iter()).zip(scratch.u_win.iter())
+                            {
+                                *cb_slot = sgn * gb * (ub[worst_i] as f64);
+                            }
+                            let gd = waterfill_solve(&cb, &fixed_rel, eff_amp, &gmin_zero);
+                            let mut changed = false;
+                            for b in 0..N_BANDS {
+                                if !fixed_rel[b] {
+                                    let ng = gp_p2[b] * gd[b];
+                                    if ng < gp_p2[b] - 1e-8 {
+                                        changed = true;
+                                    }
+                                    gp_p2[b] = ng;
+                                }
+                            }
+                            if !changed {
+                                break;
+                            }
+                        }
+                        for b in 0..N_BANDS {
+                            if !fixed_rel[b] {
+                                gp_acc[b] = gp_p2[b];
+                            }
+                        }
+                    }
+
                     for b in 0..N_BANDS {
                         if gp_acc[b] < g_tgt[b] {
                             g_tgt[b] = gp_acc[b];
-                            g_min_floor[b] = 0.0;
                         }
                     }
                 }
             }
 
+            // Advance per-sample v_lim delay line and previous-chunk peak/limit memory
+            cs.v_lim_prev = v_lim_raw;
+            cs.v_peak_prev = max_v_full;
+            cs.v_lim_delay
+                .copy_from_slice(&scratch.v_lim_win[n..n + POST_DELAY]);
+
             cs.pending_need_analysis = need_analysis;
             cs.pending_pre_active = pre_active;
             cs.pending_any_cut = any_cut;
             cs.pending_g_tgt = g_tgt;
-            cs.pending_g_min_floor = g_min_floor;
         }
 
         // Optional fast_link_group linking (no-op on lsm2 Macs where link_group == None)
@@ -1299,11 +1575,11 @@ impl LsmMechEngine {
         }
 
         // Step B2: Synthesize 5-band output (or 0-ULP idle bypass), apply per-sample g_slow
-        //          with Apple min() precedence + hard peak clamp + non-finite guard.
+        //          with Apple min() precedence + hard peak clamp + non-finite guard, then
+        //          advance post-limiter actual-output H_v / H_x state for next chunk's ZIR.
         for c in 0..n_ch {
             let cs = &mut self.channels[c];
             let g_tgt = cs.pending_g_tgt;
-            let g_min_floor = cs.pending_g_min_floor;
             let any_cut = cs.pending_any_cut;
             let pre_active = cs.pending_pre_active;
             let need_analysis = cs.pending_need_analysis;
@@ -1315,7 +1591,8 @@ impl LsmMechEngine {
                 let mut attacking = [false; N_BANDS];
                 for b in 0..N_BANDS {
                     if g_tgt[b] < cs.g_cur[b] - 1e-9 {
-                        let t99 = (0.99 * g_tgt[b]).max(g_min_floor[b]);
+                        // Exact 0.99 attack-target margin applied after g_vel_min floor clamping
+                        let t99 = 0.99 * g_tgt[b];
                         // Preserve an in-progress <160-sample ramp unless a deeper cut arrives
                         if cs.ramp_pos[b] >= 0 && t99 >= cs.g_ramp_target[b] - 1e-9 {
                             attacking[b] = true;
@@ -1441,6 +1718,20 @@ impl LsmMechEngine {
                 cs.pending_telem.fast_gain = 1.0;
                 cs.pending_telem.vel_gain = 1.0;
                 cs.pending_telem.disp_gain = 1.0;
+            }
+
+            // Advance post-limiter actual-output H_v / H_x state for next chunk's exact ZIR
+            if cs.control_velocity {
+                let vfs_c = cs.volts_full_scale;
+                for &y in out_slice.iter() {
+                    let _ = cs.hv_out_bq.step((y as f64) * vfs_c);
+                }
+            }
+            if cs.control_displacement {
+                let vfs_c = cs.volts_full_scale;
+                for &y in out_slice.iter() {
+                    let _ = cs.hx_out_bq.step((y as f64) * vfs_c);
+                }
             }
 
             telem_out[c] = cs.pending_telem;
@@ -1761,12 +2052,85 @@ mod tests {
         );
         assert!(eng.telemetry()[1].thermal_gain < 0.35);
 
-        // Verify live closed-loop R_dc updates + reset_cold_rdc on LsmMechEngine directly
+        // Verify live closed-loop R_dc updates + reset_cold_rdc on both pre- and post-limiter biquads
         let mut lsm = LsmMechEngine::new(&cfg, 48_000);
         let bv0_cold = lsm.channels[0].hv_bq.b0;
+        let bx0_cold = lsm.channels[0].hx_bq.b0;
+        assert_eq!(lsm.channels[0].hv_out_bq.b0, bv0_cold);
+        assert_eq!(lsm.channels[0].hx_out_bq.b0, bx0_cold);
         lsm.update_closed_loop_rdc(0, 6.0);
         assert!(lsm.channels[0].hv_bq.b0 < bv0_cold);
+        assert_eq!(lsm.channels[0].hv_out_bq.b0, lsm.channels[0].hv_bq.b0);
+        assert_eq!(lsm.channels[0].hx_out_bq.b0, lsm.channels[0].hx_bq.b0);
         lsm.reset_cold_rdc(0);
         assert!((lsm.channels[0].hv_bq.b0 - bv0_cold).abs() < 1e-12);
+        assert_eq!(lsm.channels[0].hv_out_bq.b0, lsm.channels[0].hv_bq.b0);
+        assert_eq!(lsm.channels[0].hx_out_bq.b0, lsm.channels[0].hx_bq.b0);
+    }
+
+    #[test]
+    fn stereo_multi_tweeter_max_masking_and_falling_vlim_ramp() {
+        // 4ch stereo setup (ch0 lw -> ch2 lt, ch1 rw -> ch3 rt): broadband noise ONLY on ch3 rt
+        // must unmask BOTH ch0 lw and ch1 rw via max(ch2, ch3) tweeter masking, and when noise
+        // drops off, the falling-v_lim ramp cleanly re-engages velocity limiting.
+        let mut lw = aid37_woofer(true, Vec::new());
+        lw.mechanical.velocity_masking.as_mut().unwrap().source_channel = 2;
+        let mut rw = aid37_woofer(true, Vec::new());
+        rw.name = "rw".to_string();
+        rw.mechanical.velocity_masking.as_mut().unwrap().source_channel = 3;
+        let lt = aid37_tweeter();
+        let mut rt = aid37_tweeter();
+        rt.name = "rt".to_string();
+
+        let cfg = SafetyConfig {
+            lookahead_samples: LSM_TOTAL_DELAY,
+            fast_attack_ms: 0.5,
+            fast_release_ms: 200.0,
+            thermal_release_ms: 500.0,
+            power_rail: None,
+            drivers: vec![lw, rw, lt, rt],
+        };
+        let mut eng = SafetyEngine::new(&cfg, 48_000).unwrap();
+
+        let n = 48_000;
+        let mut ch0: Vec<f32> = (0..n)
+            .map(|i| (0.07 * (2.0 * PI * 521.0 * (i as f64) / 48_000.0).sin()) as f32)
+            .collect();
+        let mut ch1 = ch0.clone();
+        let mut ch2 = vec![0.0_f32; n];
+        let mut seed: u64 = 0xfeed_face_cafe_beef;
+        // Broadband masker on ch3 ONLY during first half [0..24_000), silent in second half
+        let mut ch3: Vec<f32> = (0..n)
+            .map(|i| {
+                if i < n / 2 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let u = (((seed >> 33) as f64) / ((1u64 << 31) as f64)) - 0.5;
+                    (u * 0.14) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        for off in (0..n).step_by(256) {
+            let end = (off + 256).min(n);
+            let mut sl = [
+                &mut ch0[off..end],
+                &mut ch1[off..end],
+                &mut ch2[off..end],
+                &mut ch3[off..end],
+            ];
+            eng.process_planar(&mut sl, None);
+        }
+
+        let rms = |v: &[f32]| -> f64 {
+            (v.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / (v.len() as f64)).sqrt()
+        };
+        let rms_ch0_masked = rms(&ch0[12_000..22_000]);
+        let rms_ch0_unmasked = rms(&ch0[38_000..47_000]);
+        assert!(
+            rms_ch0_masked > rms_ch0_unmasked * 1.35,
+            "ch3 rt broadband noise must unmask ch0 lw and re-limit on drop: masked={rms_ch0_masked:.4}, unmasked={rms_ch0_unmasked:.4}"
+        );
     }
 }

@@ -273,26 +273,6 @@ fn zrop_execute_inv<const C: usize, const HALF: usize>(
 // Public DFT setups
 // =========================================================================
 
-/// Bit-exact macOS ARM64 `vDSP_DFT_zop` setup for 320-point forward complex DFT (`16 x 20`).
-#[derive(Clone, Debug)]
-pub struct DftZop320 {
-    core: AmxZopCore<20>,
-}
-
-impl DftZop320 {
-    /// Creates a forward 320-point complex DFT setup.
-    pub fn new_forward() -> Self {
-        Self {
-            core: AmxZopCore::new(),
-        }
-    }
-
-    /// Executes the 320-point complex out-of-place forward DFT (`len >= 320` for all 4 slices).
-    pub fn execute(&self, in_r: &[f32], in_i: &[f32], out_r: &mut [f32], out_i: &mut [f32]) {
-        self.core.execute_fwd(in_r, in_i, out_r, out_i);
-    }
-}
-
 /// Bit-exact macOS ARM64 `vDSP_DFT_zrop` setup for 640-point real DFT
 /// (320 split-complex even/odd elements).
 #[derive(Clone, Debug)]

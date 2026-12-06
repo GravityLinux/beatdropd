@@ -13,70 +13,98 @@ use std::f64::consts::{LN_10, PI};
 use crate::config::ControlFreakConfig;
 use crate::primitives::apple_libm::{cosf, expf, log10f, sinf};
 use crate::primitives::vdsp_biquadm::BiquadmSetup;
-use crate::primitives::vdsp_conv::{conv, conv_d, svesq};
+use crate::primitives::vdsp_conv::{conv, dotpr, svesq};
 use crate::primitives::vdsp_vec::vpoly_inplace;
 
 const DEFAULT_SCRATCH_CAP: usize = 2048;
 
-/// 49-tap symmetric 2x oversampling FIR half-table (`u[0..24]`, center at 0).
-const OS1_HALF: [f64; 25] = [
-    0.374998167176,
-    0.291651955510,
-    0.108866106979,
-    -0.037677627937,
-    -0.069645154170,
-    -0.019767324238,
-    0.027728307707,
-    0.027784964698,
-    0.000000000157,
-    -0.016353279873,
-    -0.009512522130,
-    0.003869723968,
-    0.007495188318,
-    0.002090506642,
-    -0.002760504190,
-    -0.002519486642,
-    -0.000000006711,
-    0.001131460270,
-    0.000551500330,
-    -0.000182145725,
-    -0.000275706858,
-    -0.000057197680,
-    0.000052391563,
-    0.000029740387,
-    -0.000000003719,
+/// 49-tap float32 2x oversampling FIR for `os_mode == 1` (`fc = 18 kHz @ 96 kHz`),
+/// stored in time-reversed downsampler order `h_rev[0..48]` (`h_caus[m] = h_rev[48 - m]`).
+const OS1_REV_U32: [u32; 49] = [
+    0x1ea2_921c,
+    0x37f9_748e,
+    0x385b_beaa,
+    0xb86f_e2cb,
+    0xb990_8cc0,
+    0xb93e_fea7,
+    0x3a10_9255,
+    0x3a94_4dbc,
+    0x0000_0000,
+    0xbb25_1e39,
+    0xbb34_e99e,
+    0x3b09_0163,
+    0x3bf5_9a11,
+    0x3b7d_9ab0,
+    0xbc1b_da3c,
+    0xbc85_f753,
+    0x0000_0000,
+    0x3ce3_9d3c,
+    0x3ce3_2687,
+    0xbca1_ef01,
+    0xbd8e_a224,
+    0xbd1a_53ea,
+    0x3dde_f540,
+    0x3e95_5366,
+    0x3ebf_ffc2,
+    0x3e95_5367,
+    0x3dde_f540,
+    0xbd1a_53ea,
+    0xbd8e_a223,
+    0xbca1_ef02,
+    0x3ce3_2687,
+    0x3ce3_9d39,
+    0x0000_0000,
+    0xbc85_f754,
+    0xbc1b_da3a,
+    0x3b7d_9ab3,
+    0x3bf5_9a13,
+    0x3b09_0163,
+    0xbb34_e99f,
+    0xbb25_1e39,
+    0x0000_0000,
+    0x3a94_4dba,
+    0x3a10_9255,
+    0xb93e_fea6,
+    0xb990_8cc2,
+    0xb86f_e2cb,
+    0x385b_beaa,
+    0x37f9_7490,
+    0x1ea2_921c,
 ];
 
-/// 48-tap symmetric 4x True-Peak polyphase FIR branches (`k = -5..+6`).
+/// 48-tap symmetric 4x True-Peak polyphase FIR branches (`k = -5..+6`, exact Q13 = int / 8192.0f).
 const TP_P18_K: [f32; 12] = [
-    -0.0089850520f32,
-    0.0161201730f32,
-    -0.0288049400f32,
-    0.0515317510f32,
-    -0.1107269770f32,
-    1.0523042679f32,
-    0.1486490970f32,
-    -0.0643485110f32,
-    0.0359400550f32,
-    -0.0212733970f32,
-    0.0118919110f32,
-    0.0018498190f32,
+    -68.0f32 / 8192.0f32,
+    122.0f32 / 8192.0f32,
+    -218.0f32 / 8192.0f32,
+    390.0f32 / 8192.0f32,
+    -838.0f32 / 8192.0f32,
+    7964.0f32 / 8192.0f32,
+    1125.0f32 / 8192.0f32,
+    -487.0f32 / 8192.0f32,
+    272.0f32 / 8192.0f32,
+    -161.0f32 / 8192.0f32,
+    90.0f32 / 8192.0f32,
+    14.0f32 / 8192.0f32,
 ];
 
 const TP_P38_K: [f32; 12] = [
-    -0.0204806120f32,
-    0.0358079229f32,
-    -0.0630272933f32,
-    0.1099342965f32,
-    -0.2168296041f32,
-    0.8440631978f32,
-    0.5034253087f32,
-    -0.1802288757f32,
-    0.0964567931f32,
-    -0.0560242219f32,
-    0.0317118381f32,
-    -0.0315797272f32,
+    -155.0f32 / 8192.0f32,
+    271.0f32 / 8192.0f32,
+    -477.0f32 / 8192.0f32,
+    832.0f32 / 8192.0f32,
+    -1641.0f32 / 8192.0f32,
+    6388.0f32 / 8192.0f32,
+    3810.0f32 / 8192.0f32,
+    -1364.0f32 / 8192.0f32,
+    730.0f32 / 8192.0f32,
+    -424.0f32 / 8192.0f32,
+    240.0f32 / 8192.0f32,
+    -239.0f32 / 8192.0f32,
 ];
+
+/// +0.688 dB conservative 4x intersample peak safety margin (`10^(0.688 / 20)`).
+const TP_GAIN: f32 = f32::from_bits(0x3f8a_8d15);
 
 fn build_deesser_setups(
     sr: f64,
@@ -191,10 +219,10 @@ struct CfrkScratch {
     cap: usize,
     bufs: Vec<Vec<f32>>,
     tmps: Vec<Vec<f32>>,
-    os_in: Vec<f64>,
-    os_mid: Vec<f64>,
-    os_out: Vec<f64>,
-    os_ws: Vec<f32>,
+    os_xpad: Vec<f32>,
+    os_ye: Vec<f32>,
+    os_yo: Vec<f32>,
+    os_u2x: Vec<f32>,
     g_hold_buf: Vec<f32>,
     g_sm_buf: Vec<f32>,
     tp_pad: Vec<f32>,
@@ -214,23 +242,15 @@ impl CfrkScratch {
             cap,
             bufs: vec![vec![0.0; cap]; m_ch],
             tmps: vec![vec![0.0; cap]; m_ch],
-            os_in: if need_os {
+            os_xpad: if need_os {
+                vec![0.0; cap + 24]
+            } else {
+                Vec::new()
+            },
+            os_ye: if need_os { vec![0.0; cap] } else { Vec::new() },
+            os_yo: if need_os { vec![0.0; cap] } else { Vec::new() },
+            os_u2x: if need_os {
                 vec![0.0; 2 * cap + 48]
-            } else {
-                Vec::new()
-            },
-            os_mid: if need_os {
-                vec![0.0; 2 * cap + 48]
-            } else {
-                Vec::new()
-            },
-            os_out: if need_os {
-                vec![0.0; 2 * cap]
-            } else {
-                Vec::new()
-            },
-            os_ws: if need_os {
-                vec![0.0; 2 * cap]
             } else {
                 Vec::new()
             },
@@ -268,10 +288,10 @@ impl CfrkScratch {
             v.resize(n, 0.0);
         }
         if need_os {
-            self.os_in.resize(2 * n + 48, 0.0);
-            self.os_mid.resize(2 * n + 48, 0.0);
-            self.os_out.resize(2 * n, 0.0);
-            self.os_ws.resize(2 * n, 0.0);
+            self.os_xpad.resize(n + 24, 0.0);
+            self.os_ye.resize(n, 0.0);
+            self.os_yo.resize(n, 0.0);
+            self.os_u2x.resize(2 * n + 48, 0.0);
         }
         if need_lim {
             self.g_hold_buf.resize(n + lookahead_samp, 0.0);
@@ -314,13 +334,14 @@ pub struct Stage09ControlFreak {
     de_pre_setup: Option<BiquadmSetup>,
     de_post_setup: Option<BiquadmSetup>,
 
-    // 2x Oversampling state (49-tap double FIR history per active channel)
-    os_filt: [f64; 49],
-    os_up_hist: Vec<[f64; 48]>,
-    os_dn_hist: Vec<[f64; 48]>,
+    // 2x Oversampling state (49-tap float32 polyphase upsampler + dotpr downsampler)
+    os_dn_rev: [f32; 49],
+    os_up_even: [f32; 25],
+    os_up_odd: [f32; 25],
+    os_up_hist: Vec<[f32; 24]>,
+    os_dn_hist: Vec<[f32; 48]>,
     os_inv_s_delay: [f32; 24],
     os_inv_s_pos: usize,
-    os_sample_count: usize,
 
     // Limiter state
     tp_phases: [[f32; 12]; 4],
@@ -407,11 +428,19 @@ impl Stage09ControlFreak {
                 None => (None, None),
             };
 
-        let mut os_filt = [0.0f64; 49];
+        let mut os_dn_rev = [0.0f32; 49];
         for i in 0..49 {
-            let d = (i as isize - 24).unsigned_abs();
-            os_filt[i] = OS1_HALF[d];
+            os_dn_rev[i] = f32::from_bits(OS1_REV_U32[i]);
         }
+        let mut os_up_even = [0.0f32; 25];
+        for i in 0..25 {
+            os_up_even[i] = 2.0f32 * os_dn_rev[48 - 2 * i];
+        }
+        let mut os_up_odd = [0.0f32; 25];
+        for i in 0..24 {
+            os_up_odd[i] = 2.0f32 * os_dn_rev[47 - 2 * i];
+        }
+        os_up_odd[24] = 0.0f32;
 
         let mut tp_phases = [[0.0f32; 12]; 4];
         for m_idx in 0..12 {
@@ -471,12 +500,13 @@ impl Stage09ControlFreak {
             det_d: 0.0,
             de_pre_setup,
             de_post_setup,
-            os_filt,
-            os_up_hist: vec![[0.0; 48]; m],
+            os_dn_rev,
+            os_up_even,
+            os_up_odd,
+            os_up_hist: vec![[0.0; 24]; m],
             os_dn_hist: vec![[0.0; 48]; m],
-            os_inv_s_delay: [1.0; 24],
+            os_inv_s_delay: [0.0; 24],
             os_inv_s_pos: 0,
-            os_sample_count: 0,
             tp_phases,
             tp_hist: vec![[0.0; 11]; m],
             lim_delay: vec![vec![0.0; l]; m],
@@ -604,66 +634,57 @@ impl Stage09ControlFreak {
                 }
             }
 
-            // 1c. Waveshaper (1x or 2x oversampled via double-precision vDSP_convD)
+            // 1c. Waveshaper (1x or 2x oversampled via float32 polyphase conv + dotpr(49))
             if self.os_mode == 1 {
                 let n2 = 2 * n;
                 let sat_flavor = self.sat_flavor;
                 let sat_clamp = self.sat_clamp;
                 let sat_poly = self.sat_poly;
                 for c in 0..m {
-                    // Prepend 48-sample 2x history + zero-stuff 2x (gain 2.0)
-                    self.scratch.os_in[..48].copy_from_slice(&self.os_up_hist[c]);
-                    for i in 0..n {
-                        self.scratch.os_in[48 + 2 * i] = 2.0 * (self.scratch.bufs[c][i] as f64);
-                        self.scratch.os_in[48 + 2 * i + 1] = 0.0;
-                    }
-                    // Save new upsample history
-                    self.os_up_hist[c].copy_from_slice(&self.scratch.os_in[n2..n2 + 48]);
+                    // Prepend 24-sample 1x history and run 2x25 polyphase upsampler via conv
+                    self.scratch.os_xpad[..24].copy_from_slice(&self.os_up_hist[c]);
+                    self.scratch.os_xpad[24..24 + n].copy_from_slice(&self.scratch.bufs[c][..n]);
+                    self.os_up_hist[c].copy_from_slice(&self.scratch.os_xpad[n..n + 24]);
 
-                    // Upsample FIR via vDSP_convD into os_mid[48..]
-                    self.scratch.os_mid[..48].copy_from_slice(&self.os_dn_hist[c]);
-                    conv_d(
-                        &self.scratch.os_in[..n2 + 48],
-                        &self.os_filt,
+                    conv(
+                        &self.scratch.os_xpad[..n + 24],
+                        &self.os_up_even,
                         true,
-                        &mut self.scratch.os_mid[48..48 + n2],
+                        &mut self.scratch.os_ye[..n],
+                    );
+                    conv(
+                        &self.scratch.os_xpad[..n + 24],
+                        &self.os_up_odd,
+                        true,
+                        &mut self.scratch.os_yo[..n],
                     );
 
-                    // Apply float32 waveshaper at 2x rate
-                    for i in 0..n2 {
-                        self.scratch.os_ws[i] = self.scratch.os_mid[48 + i] as f32;
+                    // Prepend 48-sample 2x history and interleave even/odd branches into os_u2x[48..]
+                    self.scratch.os_u2x[..48].copy_from_slice(&self.os_dn_hist[c]);
+                    for i in 0..n {
+                        self.scratch.os_u2x[48 + 2 * i] = self.scratch.os_ye[i];
+                        self.scratch.os_u2x[48 + 2 * i + 1] = self.scratch.os_yo[i];
                     }
+
+                    // Apply float32 waveshaper at 2x rate
                     apply_waveshaper_slice(
                         sat_flavor,
                         sat_clamp,
                         &sat_poly,
-                        &mut self.scratch.os_ws[..n2],
+                        &mut self.scratch.os_u2x[48..48 + n2],
                     );
-                    for i in 0..n2 {
-                        self.scratch.os_mid[48 + i] = self.scratch.os_ws[i] as f64;
-                    }
 
-                    // Save new downsample history
-                    self.os_dn_hist[c].copy_from_slice(&self.scratch.os_mid[n2..n2 + 48]);
+                    // Save new 48-sample 2x downsample history
+                    self.os_dn_hist[c].copy_from_slice(&self.scratch.os_u2x[n2..n2 + 48]);
 
-                    // Downsample FIR via vDSP_convD & decimate by 2
-                    conv_d(
-                        &self.scratch.os_mid[..n2 + 48],
-                        &self.os_filt,
-                        true,
-                        &mut self.scratch.os_out[..n2],
-                    );
+                    // Downsample FIR via dotpr(49) & decimate by 2
                     let dst = &mut self.scratch.bufs[c][..n];
                     for i in 0..n {
-                        if self.os_sample_count + i < 24 {
-                            dst[i] = 0.0f32;
-                        } else {
-                            dst[i] = self.scratch.os_out[2 * i] as f32;
-                        }
+                        dst[i] = dotpr(&self.scratch.os_u2x[2 * i..2 * i + 49], &self.os_dn_rev);
                     }
                 }
 
-                // Post-scale by 24-sample-delayed 1/sf
+                // Post-scale by 24-sample zero-initialized delay on 1/sf
                 let mut p = self.os_inv_s_pos;
                 for i in 0..n {
                     let isf = self.os_inv_s_delay[p];
@@ -677,7 +698,6 @@ impl Stage09ControlFreak {
                     }
                 }
                 self.os_inv_s_pos = p;
-                self.os_sample_count += n;
             } else {
                 let sat_flavor = self.sat_flavor;
                 let sat_clamp = self.sat_clamp;
@@ -741,7 +761,7 @@ impl Stage09ControlFreak {
                             &mut self.scratch.tp_out[..n],
                         );
                         for i in 0..n {
-                            let a = self.scratch.tp_out[i].abs();
+                            let a = self.scratch.tp_out[i].abs() * TP_GAIN;
                             if a > self.scratch.tmps[0][i] {
                                 self.scratch.tmps[0][i] = a;
                                 if a > t_eff {

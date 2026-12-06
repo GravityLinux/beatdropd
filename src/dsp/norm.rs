@@ -6,89 +6,100 @@
 //!   - Exact lookahead delay (`cfg.lookahead_samples`, 144 samples = 3.000 ms @ 48 kHz).
 //!   - Pure broadband L/R-linked scalar gain `g[i]` multiplying delayed samples.
 //!   - Per-sample gain smoother: 200.0 Hz 1st-order bilinear Butterworth LPF in Apple's
-//!     3-tier vectorized TDF-II biquad ([`Biquad3Tier`]), pre-charged to `z1 = g_init * (1 - b0)`.
+//!     3-tier vectorized TDF-II biquad ([`Biquad3Tier`]), pre-charged to
+//!     `z1 = fmaf(-a1_200, g_init, b0_200 * g_init)`.
 //!   - Each render call slices at max 512 samples; the sidechain processes all `n` samples of
-//!     each chunk, evaluates one target gain `u = expf((f32)f(L_eff) * (f32)(LN_10 / 20.0))`
-//!     at the end of the chunk, and smooths constant `u` through the 200 Hz biquad.
+//!     each chunk, evaluates one target gain `u = vvexpf(f(L_eff) * f32(LN_10 / 20.0))`
+//!     at the end of the chunk (while reset uses scalar `expf`), and smooths constant `u`
+//!     through the 200 Hz biquad.
 //! - Static gain curve `f(L)`:
-//!   - Uniform cubic B-spline (`h = 5.5 dB`) on knots `L_k = T + 5.5 * k` sampled from the
-//!     piecewise-linear curve with upward slope `-M / (M + U)`, downward slope `-(|T| - D) / |T|`,
-//!     and ceiling `+M`.
+//!   - Uniform cubic B-spline (`h = 5.5 dB`) on fixed float32 grid `L_k = -100.0 + k * 5.5`
+//!     with FMA Horner evaluation sampled from the piecewise-linear curve.
 //! - Sidechain weighting & shared 30.0 ms power LPF (all 3 branches share `p_fast`):
 //!   - ITU-R BS.1770-4 Stage 1 high-shelf -> Stage 2 (80 Hz 2nd-order Butterworth HPF when
 //!     `sidechain_hpf_hz > 0.0`, or BS.1770 RLB HPF otherwise) via [`BiquadmSetup`] (2x2),
 //!     reset at `chunk_idx == 1`.
-//!   - Stereo power sum `p[n] = w_L[n]^2 + w_R[n]^2` -> shared 30.0 ms 1-pole LPF via
-//!     [`BiquadmSetup`] (1x1), pre-charged at reset to `-70.0 LKFS`.
-//! - 3-branch loudness estimator `L_eff = max(L_det1, L_det2, L_det3) - onset_sub512_dip`:
-//!   - Branch 1: per-chunk `max(p_fast)` over `sample_idx % 64 == 0`, -8 dB attack / -1 dB
-//!     release with Forward-Euler adaptive tau (`64.0 s -> 0.064 s`, `T_adapt = 0.64 s`).
-//!   - Branch 2: 512-sample hop 95-block sliding median of `p_fast`, -5 dB attack / 0 dB
-//!     release (`tau = 2.31601 s`).
-//!   - Branch 3: 4096-sample hop 600x64 (0.800 s) boxcar -> 3-slot FIFO -> 701-bin 0.1 dB
-//!     leaky histogram (`[-70.0, 0.0] LKFS`), absolute & gated -20 dB relative gate, adaptive
-//!     forgetting `tau(R)` (`5.0 s -> 2.0 s`), rise-unlock guard, and per-chunk -1.500 dB
-//!     quiet-onset detector.
+//!   - Stereo power sum `p[n] = max(w_L[n]^2 + w_R[n]^2, 1e-12)` -> shared 30.0 ms 1-pole LPF
+//!     via [`BiquadmSetup`] (1x1), pre-charged at reset to `1.0e-7` (-70.0 dB).
+//! - 3-branch loudness estimator `L_eff = max(L_det1, max(L_det2, L_det3) - onset_sub512_dip)`:
+//!   - Branch 1: per-chunk `max(p_fast)` over `sample_idx % 64 == 0` -> `vdbcon`, -8 dB attack /
+//!     -1 dB release with dimensionless multiplier `u: 1000.0 -> 1.0` (`tau = 0.064 * u`).
+//!   - Branch 2: 512-sample hop 95-block sliding median of `p_fast` -> `vdbcon`, -5 dB attack /
+//!     0 dB release with exact float32 pole `0x3f7ed2dc` + FMA release.
+//!   - Branch 3: 4096-sample hop 600x64 (0.800 s) boxcar -> 3-slot FIFO -> 1001-bin 0.1 dB
+//!     float32 leaky histogram (`[-100.0, 0.0] LKFS`, 11-bin boxcar prior), `vramp` + `vvexpf`
+//!     `bin_p`, `sve` / `dotpr` gated sum, quadratic adaptive forgetting `tau(R)`, rise-unlock
+//!     guard, and per-chunk -1.500 dB quiet-onset detector.
 
 use std::f64::consts::{LN_10, PI};
 
 use crate::config::NormConfig;
-use crate::primitives::apple_libm::{expf, log10f};
+use crate::primitives::apple_libm::{expf, log10f, vvexpf, vvexpf_scalar};
 use crate::primitives::vdsp_biquadm::{Biquad3Tier, BiquadmSetup};
+use crate::primitives::vdsp_conv::dotpr;
+use crate::primitives::vdsp_vec::{sve, vdbcon, vramp};
 
 const MAX_CHUNK: usize = 512;
 const MED_WIN_LEN: usize = 95;
 const DET3_PF64_RING: usize = 1024;
 const DET3_BOX64_LEN: usize = 600; // 600 * 64 = 38400 samples = 0.8000 s @ 48 kHz
 const DET3_FIFO_LEN: usize = 3; // 3 x 4096-sample FIFO queue after 0.800 s boxcar
-const DET3_HIST_BINS: usize = 701; // -70.0 .. 0.0 LKFS in 0.1 dB bins
+const DET3_HIST_BINS: usize = 1001; // -100.0 .. 0.0 LKFS in 0.1 dB bins
 const LN10_OVER_20_F32: f32 = (LN_10 / 20.0) as f32;
+const LN10_OVER_10_F32: f32 = (LN_10 / 10.0) as f32;
+const PF_INIT_F32: f32 = 1.0e-7_f32;
+const A_B2_F32: f32 = f32::from_bits(0x3f7e_d2dc);
 
 #[inline]
-fn bspline3(u: f64) -> f64 {
-    let a = u.abs();
-    if a < 1.0 {
-        (2.0 / 3.0) - a * a + 0.5 * a * a * a
-    } else if a < 2.0 {
-        let t = 2.0 - a;
-        (t * t * t) / 6.0
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn pwl_gain(l: f64, t: f64, m: f64, u: f64, d: f64) -> f64 {
+fn pwl_gain_f32(l: f32, t: f32, m: f32, u: f32, d: f32) -> f32 {
     let knee_lo = t - (m + u);
     if l <= knee_lo {
         m
     } else if l <= t {
         let den = m + u;
-        if den > 1e-12 {
-            -(m / den) * (l - t)
+        if den > 1e-12_f32 {
+            -m * (l - t) / den
         } else {
-            0.0
+            0.0_f32
         }
     } else {
         let at = t.abs();
-        let slope_dn = if at > 1e-12 { -((at - d) / at) } else { 0.0 };
-        slope_dn * (l - t)
+        if at <= 1e-12_f32 {
+            return 0.0_f32;
+        }
+        let s = (t + d) / (-t);
+        s.mul_add(l, -s * t)
     }
 }
 
-fn eval_bspline_curve(l: f64, h: f64, t: f64, m: f64, u: f64, d: f64) -> f64 {
-    let k0 = ((l - t) / h).floor() as i32;
-    let mut val = 0.0_f64;
-    for k in (k0 - 1)..=(k0 + 2) {
-        let lk = t + (k as f64) * h;
-        val += pwl_gain(lk, t, m, u, d) * bspline3((l - lk) / h);
+/// Uniform cubic B-spline on fixed float32 grid `L_k = -100.0 + k * h` (`h = 5.5`),
+/// matching clang ARM64 `#pragma STDC FP_CONTRACT ON` FMA contraction order to 0 ULP.
+fn eval_bspline_curve_f32(l: f32, h: f32, t: f32, m: f32, u: f32, d: f32) -> f32 {
+    let x = (l + 100.0_f32) * (1.0_f32 / h);
+    let k0 = x.floor() as i32;
+    let frac = x - (k0 as f32);
+
+    let mut c = [0.0_f32; 4];
+    for (i, slot) in c.iter_mut().enumerate() {
+        let lk = ((k0 - 1 + (i as i32)) as f32).mul_add(h, -100.0_f32);
+        *slot = pwl_gain_f32(lk, t, m, u, d);
     }
-    val
+
+    const INV6: f32 = 1.0_f32 / 6.0_f32;
+    const TWO3: f32 = 2.0_f32 / 3.0_f32;
+    let a3 = INV6.mul_add(
+        c[3],
+        (-0.5_f32).mul_add(c[2], (-INV6).mul_add(c[0], 0.5_f32 * c[1])),
+    );
+    let a2 = 0.5_f32.mul_add(c[2], 0.5_f32.mul_add(c[0], -c[1]));
+    let a1 = 0.5_f32.mul_add(c[2], -0.5_f32 * c[0]);
+    let a0 = INV6.mul_add(c[2], INV6.mul_add(c[0], TWO3 * c[1]));
+    a3.mul_add(frac, a2).mul_add(frac, a1).mul_add(frac, a0)
 }
 
 #[inline]
 fn det3_l2bin(l: f64) -> usize {
-    let bi = 700_i64 + (l * 10.01).round() as i64;
+    let bi = 1000_i64 + (l * 10.01).round() as i64;
     bi.clamp(0, (DET3_HIST_BINS - 1) as i64) as usize
 }
 
@@ -227,7 +238,7 @@ fn build_pf_setup(sr: f64) -> (BiquadmSetup, f32) {
     let b_pf_f = 1.0_f32 - a_pf_f;
     let pfc = [b_pf_f as f64, 0.0, 0.0, -(a_pf_f as f64), 0.0];
     let mut pf_setup = BiquadmSetup::new(&pfc, 1, 1);
-    let pf_init = 10.0_f64.powf((-70.0 + 0.691) / 10.0) as f32;
+    let pf_init = PF_INIT_F32; // -70.0 dB
     let x_pre = [pf_init / b_pf_f];
     let mut y_pre = [0.0_f32];
     pf_setup.process(&[&x_pre[..]], &mut [&mut y_pre[..]], 1);
@@ -264,21 +275,21 @@ pub struct Stage01Norm {
     // Branch 1
     p_fast: f32,
     l_det1: f64,
-    det1_tau: f64,
+    det1_tau_mult: f32, // dimensionless [1000.0 -> 1.0], tau = 0.064 * det1_tau_mult
 
     // Branch 2
     med_win: [f64; MED_WIN_LEN],
     med_pos: usize,
-    c_b2: f64,
     l_det2: f64,
 
     // Branch 3
     pf64_ring: [f64; DET3_PF64_RING],
     pf64_idx: usize,
     pm_fifo: [f64; DET3_FIFO_LEN],
+    pm_valid: [bool; DET3_FIFO_LEN],
     det3_k: i32,
-    hist_w: [f64; DET3_HIST_BINS],
-    bin_p: [f64; DET3_HIST_BINS],
+    hist_w: [f32; DET3_HIST_BINS],
+    bin_p: [f32; DET3_HIST_BINS],
     p_gate: f64,
     a_gate: f64,
     l_d3_track: f64,
@@ -289,7 +300,6 @@ pub struct Stage01Norm {
     onset_l_min: f64,
     onset_l_prev: f64,
     onset_armed: bool,
-    det3_has_run: bool,
     onset_sub512_dip: f64,
 
     // Combined loudness estimate
@@ -304,7 +314,7 @@ pub struct Stage01Norm {
     pf_buf: [f32; MAX_CHUNK],
     u_buf: [f32; MAX_CHUNK],
     g_buf: [f32; MAX_CHUNK],
-    hist_scratch: [f64; DET3_HIST_BINS],
+    hist_scratch: [f32; DET3_HIST_BINS],
 }
 
 impl Stage01Norm {
@@ -330,28 +340,38 @@ impl Stage01Norm {
         let a1_200 = ((k200 - 1.0) / (1.0 + k200)) as f32;
         let mut g_bq = Biquad3Tier::new(b0_200, b0_200, 0.0, a1_200, 0.0);
 
-        let gdb_init = eval_bspline_curve(
-            exp_reset_lkfs,
-            bspline_h,
-            target_lkfs,
-            max_gain_db,
-            up_range_db,
-            dn_range_db,
+        let gdb_init = eval_bspline_curve_f32(
+            exp_reset_lkfs as f32,
+            bspline_h as f32,
+            target_lkfs as f32,
+            max_gain_db as f32,
+            up_range_db as f32,
+            dn_range_db as f32,
         );
-        let g_init = expf((gdb_init as f32) * LN10_OVER_20_F32) * (output_gain_lin as f32);
-        precharge_first_order_biquad(&mut g_bq, b0_200, a1_200, g_init * (1.0_f32 - b0_200));
+        let g_init = expf(gdb_init * LN10_OVER_20_F32) * (output_gain_lin as f32);
+        let z1_init = (-a1_200).mul_add(g_init, b0_200 * g_init);
+        precharge_first_order_biquad(&mut g_bq, b0_200, a1_200, z1_init);
 
         let p_init_b2 = 10.0_f64.powf(exp_reset_lkfs / 10.0);
-        let c_b2 = 1.0 - (-512.0 / (sr * 2.31601)).exp();
 
         let dt4k = 4096.0 / sr;
-        let mut bin_p = [0.0_f64; DET3_HIST_BINS];
-        for (j, slot) in bin_p.iter_mut().enumerate() {
-            let lj = -70.0 + 0.1 * (j as f64);
-            *slot = 10.0_f64.powf((lj + 0.691) / 10.0);
+        let mut l_arr = [0.0_f32; DET3_HIST_BINS];
+        let mut x_arr = [0.0_f32; DET3_HIST_BINS];
+        let mut bin_p = [0.0_f32; DET3_HIST_BINS];
+        vramp(-100.0_f32, 0.1_f32, &mut l_arr);
+        for k in 0..DET3_HIST_BINS {
+            x_arr[k] = (l_arr[k] + 0.691_f32) * LN10_OVER_10_F32;
         }
-        let mut hist_w = [0.0_f64; DET3_HIST_BINS];
-        hist_w[det3_l2bin(exp_reset_lkfs)] = 0.960 / dt4k;
+        vvexpf(&mut bin_p, &x_arr);
+
+        let mut hist_w = [0.0_f32; DET3_HIST_BINS];
+        let b0 = det3_l2bin(exp_reset_lkfs) as isize;
+        for d in -5_isize..=5_isize {
+            let bj = b0 + d;
+            if bj >= 0 && (bj as usize) < DET3_HIST_BINS {
+                hist_w[bj as usize] = 1.0_f32;
+            }
+        }
         let a_gate = (-dt4k / 1.0).exp();
 
         Self {
@@ -374,14 +394,14 @@ impl Stage01Norm {
             chunk_idx: 0,
             p_fast: pf_init,
             l_det1: exp_reset_lkfs,
-            det1_tau: 64.0,
+            det1_tau_mult: 1000.0_f32,
             med_win: [p_init_b2; MED_WIN_LEN],
             med_pos: 0,
-            c_b2,
             l_det2: exp_reset_lkfs,
-            pf64_ring: [0.0; DET3_PF64_RING],
+            pf64_ring: [pf_init as f64; DET3_PF64_RING],
             pf64_idx: 0,
             pm_fifo: [0.0; DET3_FIFO_LEN],
+            pm_valid: [false; DET3_FIFO_LEN],
             det3_k: 0,
             hist_w,
             bin_p,
@@ -393,7 +413,6 @@ impl Stage01Norm {
             onset_l_min: exp_reset_lkfs,
             onset_l_prev: exp_reset_lkfs,
             onset_armed: false,
-            det3_has_run: false,
             onset_sub512_dip: 0.0,
             l_eff: exp_reset_lkfs,
             x_l: [0.0; MAX_CHUNK],
@@ -416,13 +435,17 @@ impl Stage01Norm {
         tmp.sort_unstable_by(|a, b| a.total_cmp(b));
         let p_med = tmp[MED_WIN_LEN / 2];
 
-        let l_m0 = 10.0 * (if p_med > 1e-12 { p_med } else { 1e-12 }).log10();
-        let l_m5 = l_m0 - 5.0;
-        if l_m5 >= self.l_det2 {
-            self.l_det2 = l_m5;
-        } else if l_m0 < self.l_det2 - 1e-12 {
-            self.l_det2 += self.c_b2 * (l_m0 - self.l_det2);
+        let mut l_m0_arr = [0.0_f32; 1];
+        vdbcon(&[p_med as f32], 1.0_f32, &mut l_m0_arr, false);
+        let l_m0_f = l_m0_arr[0];
+        let l_m5_f = l_m0_f - 5.0_f32;
+        let mut l2_f = self.l_det2 as f32;
+        if l_m5_f >= l2_f {
+            l2_f = l_m5_f;
+        } else if l_m0_f < l2_f {
+            l2_f = A_B2_F32.mul_add(l2_f, (1.0_f32 - A_B2_F32) * l_m0_f);
         }
+        self.l_det2 = l2_f as f64;
     }
 
     fn step_4096(&mut self) {
@@ -435,63 +458,39 @@ impl Stage01Norm {
             sum_w += self.pf64_ring[idx];
         }
         let p_m_now = sum_w / (DET3_BOX64_LEN as f64);
+        let l_m_now = 10.0 * (if p_m_now > 1e-18 { p_m_now } else { 1e-18 }).log10() - 0.691;
+        let valid_now = l_m_now > -70.0;
         let p_m = self.pm_fifo[0];
+        let valid = self.pm_valid[0];
         for j in 0..(DET3_FIFO_LEN - 1) {
             self.pm_fifo[j] = self.pm_fifo[j + 1];
+            self.pm_valid[j] = self.pm_valid[j + 1];
         }
         self.pm_fifo[DET3_FIFO_LEN - 1] = p_m_now;
+        self.pm_valid[DET3_FIFO_LEN - 1] = valid_now;
 
         let l_m = 10.0 * (if p_m > 1e-18 { p_m } else { 1e-18 }).log10() - 0.691;
 
-        if self.det3_k >= 4 && l_m > -70.0 {
+        if self.det3_k >= 4 && valid {
             self.p_gate = self.a_gate * self.p_gate + (1.0 - self.a_gate) * p_m;
             let l_gate_ref =
                 10.0 * (if self.p_gate > 1e-18 { self.p_gate } else { 1e-18 }).log10() - 0.691;
 
             let b_min = det3_l2bin(l_gate_ref - 20.0);
-            let b_i = det3_l2bin(self.l_i);
-            let mut w_lt = 0.0_f64;
-            let mut w_gt = 0.0_f64;
-            for j in 0..DET3_HIST_BINS {
-                if j < b_i {
-                    w_lt += self.hist_w[j];
-                } else if j > b_i {
-                    w_gt += self.hist_w[j];
-                }
-            }
-            let tau = if w_gt <= 1e-12 {
-                if w_lt > 1e-12 { 2.0 } else { 5.0 }
-            } else {
-                let r = w_lt / w_gt;
-                if r >= 3.18 {
-                    2.0
-                } else if r > 1.29 {
-                    5.0 - 3.0 * (r - 1.29) / (3.18 - 1.29)
-                } else {
-                    5.0
-                }
-            };
-            let dec = (-dt4k / tau).exp();
-            for w in &mut self.hist_w {
-                if *w > 0.0 {
-                    *w *= dec;
-                }
-            }
-            self.hist_w[det3_l2bin(l_m)] += 1.0;
+            self.hist_w[det3_l2bin(l_m)] += 1.0_f32;
 
-            let mut wg = 0.0_f64;
-            let mut pg = 0.0_f64;
-            for j in b_min..DET3_HIST_BINS {
-                let w = self.hist_w[j];
-                if w > 0.0 {
-                    wg += w;
-                    pg += w * self.bin_p[j];
-                }
-            }
-            if wg > 1e-9 {
+            let wg = sve(&self.hist_w[b_min..DET3_HIST_BINS]);
+            let pg = dotpr(
+                &self.hist_w[b_min..DET3_HIST_BINS],
+                &self.bin_p[b_min..DET3_HIST_BINS],
+            );
+            if wg > 1e-9_f32 {
                 let l_i_old = self.l_i;
-                let ratio = pg / wg;
-                self.l_i = 10.0 * (if ratio > 1e-18 { ratio } else { 1e-18 }).log10() - 0.691;
+                let mut ratio = pg / wg;
+                if ratio < 1e-18_f32 {
+                    ratio = 1e-18_f32;
+                }
+                self.l_i = (10.0_f32 * log10f(ratio) - 0.691_f32) as f64;
 
                 let mut pmax = self.p_fast as f64;
                 for jj in 0..8 {
@@ -502,7 +501,7 @@ impl Stage01Norm {
                 }
                 let l_fast8 = 10.0 * (if pmax > 1e-18 { pmax } else { 1e-18 }).log10();
                 let pf_prev =
-                    self.pf64_ring[self.pf64_idx.wrapping_sub(9) & (DET3_PF64_RING - 1)];
+                    self.pf64_ring[self.pf64_idx.wrapping_sub(8) & (DET3_PF64_RING - 1)];
                 let l_fast_prev = 10.0 * (if pf_prev > 1e-18 { pf_prev } else { 1e-18 }).log10();
 
                 if self.l_i > self.l_d3_track {
@@ -518,15 +517,40 @@ impl Stage01Norm {
                 }
                 if self.det3_k >= 5 {
                     self.l_det3 = self.l_d3_track;
-                    self.det3_has_run = true;
                 }
+            }
+
+            let b_i = det3_l2bin(self.l_i);
+            let mut w_lt = 0.0_f64;
+            let mut w_gt = 0.0_f64;
+            for j in 0..DET3_HIST_BINS {
+                if j < b_i {
+                    w_lt += self.hist_w[j] as f64;
+                } else if j > b_i {
+                    w_gt += self.hist_w[j] as f64;
+                }
+            }
+            let tau = if w_gt <= 1e-12 {
+                if w_lt > 1e-12 { 2.0 } else { 5.0 }
+            } else {
+                let r = w_lt / w_gt;
+                if r >= 10.0_f64.sqrt() {
+                    2.0
+                } else if r > 1.0 {
+                    let lr = r.ln() / 2.30259;
+                    5.0 - 12.0 * lr * lr
+                } else {
+                    5.0
+                }
+            };
+            let df = expf((-dt4k / tau) as f32);
+            for w in &mut self.hist_w {
+                *w *= df;
             }
         }
     }
 
-    fn step_quiet_onset(&mut self, slope_thr: f64, sub512: bool) {
-        let pf = self.p_fast as f64;
-        let l_fast = 10.0 * (if pf > 1e-12 { pf } else { 1e-12 }).log10();
+    fn step_quiet_onset(&mut self, l_fast: f64, slope_thr: f64, sub512: bool) {
         if l_fast < self.onset_l_min {
             self.onset_l_min = l_fast;
         }
@@ -539,13 +563,13 @@ impl Stage01Norm {
                 self.l_d3_track -= DROP;
                 self.l_i -= DROP;
                 self.l_det3 = self.l_d3_track;
-                if sub512 && self.det3_has_run {
+                if sub512 {
                     self.onset_sub512_dip = DROP;
                 }
                 self.hist_scratch.fill(0.0);
                 for j in 0..DET3_HIST_BINS {
                     let w = self.hist_w[j];
-                    if w > 0.0 {
+                    if w > 0.0_f32 {
                         let nj = j.saturating_sub(15);
                         self.hist_scratch[nj] += w;
                     }
@@ -609,7 +633,8 @@ impl Stage01Norm {
             for i in 0..n {
                 let wl = self.w_l[i];
                 let wr = self.w_r[i];
-                self.p_buf[i] = wl * wl + wr * wr;
+                let pp = wl * wl + wr * wr;
+                self.p_buf[i] = if pp > 1e-12_f32 { pp } else { 1e-12_f32 };
             }
             {
                 let pf_in: [&[f32]; 1] = [&self.p_buf[..n]];
@@ -623,6 +648,10 @@ impl Stage01Norm {
             for i in 0..n {
                 self.p_fast = self.pf_buf[i];
 
+                if self.sample_idx > 0 && (self.sample_idx & 4095) == 0 {
+                    self.step_4096();
+                }
+
                 if (self.sample_idx & 63) == 0 {
                     if self.p_fast > pf_hop_max {
                         pf_hop_max = self.p_fast;
@@ -635,8 +664,7 @@ impl Stage01Norm {
                 if (self.sample_idx & 511) == 0 {
                     self.onset_sub512_dip = 0.0;
                     if self.sample_idx > 0 && self.det3_k >= 5 && self.l_i > self.l_d3_track {
-                        let pf = self.p_fast as f64;
-                        let l_fast = 10.0 * (if pf > 1e-12 { pf } else { 1e-12 }).log10();
+                        let l_fast = 10.0 * (self.p_fast as f64).log10();
                         if (l_fast - 2.0) >= self.l_i {
                             self.l_d3_track = self.l_i;
                             self.l_det3 = self.l_d3_track;
@@ -646,57 +674,63 @@ impl Stage01Norm {
                     self.step_b2_512(pf_now);
                 }
 
-                if self.sample_idx > 0 && (self.sample_idx & 4095) == 0 {
-                    self.step_4096();
-                }
-
                 self.sample_idx += 1;
             }
 
             if hop64_cnt > 0 {
-                let clamped = if pf_hop_max > 1e-12_f32 {
-                    pf_hop_max
-                } else {
-                    1e-12_f32
-                };
-                let lf1 = (10.0_f32 * log10f(clamped) - 1.0_f32) as f64;
-                let lf8 = lf1 - 7.0;
-                let dt_c = ((hop64_cnt * 64) as f64) / self.sr;
-                if lf8 > -70.0 {
-                    let alpha_ad = (dt_c / 0.64).min(1.0);
-                    self.det1_tau += alpha_ad * (0.064 - self.det1_tau);
+                let mut l_pf_max_arr = [0.0_f32; 1];
+                vdbcon(&[pf_hop_max], 1.0_f32, &mut l_pf_max_arr, false);
+                let l_pf_max = l_pf_max_arr[0];
+                let lf1 = l_pf_max - 1.0_f32;
+                let lf8 = l_pf_max - 8.0_f32;
+                let n_f = (hop64_cnt * 64) as f32;
+                let dt_c = n_f / (self.sr as f32);
+                let mut u_tau = self.det1_tau_mult;
+                let mut l1 = self.l_det1 as f32;
+                if lf8 > -70.0_f32 {
+                    let mut alpha_ad = n_f / ((0.64 * self.sr) as f32);
+                    if alpha_ad > 1.0_f32 {
+                        alpha_ad = 1.0_f32;
+                    }
+                    u_tau = alpha_ad.mul_add(1.0_f32 - u_tau, u_tau);
                 }
-                if lf8 >= self.l_det1 {
-                    self.l_det1 = lf8;
-                } else if lf1 < self.l_det1 {
-                    self.l_det1 += (1.0 - (-dt_c / self.det1_tau).exp()) * (lf1 - self.l_det1);
+                if lf8 >= l1 {
+                    l1 = lf8;
+                } else if lf1 < l1 {
+                    l1 += (1.0_f32 - expf(-dt_c / (0.064_f32 * u_tau))) * (lf1 - l1);
                 }
+                self.det1_tau_mult = u_tau;
+                self.l_det1 = l1 as f64;
+
+                self.step_quiet_onset(
+                    l_pf_max as f64,
+                    ((n as f64) / 512.0).powf(0.80),
+                    (chunk_start_idx & 511) != 0,
+                );
             }
 
-            self.step_quiet_onset(
-                ((n as f64) / 512.0).powf(0.80),
-                (chunk_start_idx & 511) != 0,
-            );
-
-            let mut m = self.l_det1;
-            if self.l_det2 > m {
-                m = self.l_det2;
-            }
-            if self.l_det3 > m {
-                m = self.l_det3;
-            }
-            self.l_eff = m - self.onset_sub512_dip;
+            let l_slow = (if self.l_det2 > self.l_det3 {
+                self.l_det2
+            } else {
+                self.l_det3
+            }) - self.onset_sub512_dip;
+            self.l_eff = if self.l_det1 > l_slow {
+                self.l_det1
+            } else {
+                l_slow
+            };
             self.chunk_idx += 1;
 
-            let gdb = eval_bspline_curve(
-                self.l_eff,
-                self.bspline_h,
-                self.target_lkfs,
-                self.max_gain_db,
-                self.up_range_db,
-                self.dn_range_db,
+            let gdb = eval_bspline_curve_f32(
+                self.l_eff as f32,
+                self.bspline_h as f32,
+                self.target_lkfs as f32,
+                self.max_gain_db as f32,
+                self.up_range_db as f32,
+                self.dn_range_db as f32,
             );
-            let u = expf((gdb as f32) * LN10_OVER_20_F32) * (self.output_gain_lin as f32);
+            let gx = gdb * LN10_OVER_20_F32;
+            let u = vvexpf_scalar(gx) * (self.output_gain_lin as f32);
             self.u_buf[..n].fill(u);
             self.g_bq.process(&self.u_buf[..n], &mut self.g_buf[..n]);
 

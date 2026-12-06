@@ -3,25 +3,30 @@
 //! `03_Tone1`, `05_Tone2`, and `08_Tone3` (plus all 13 fleet filter types).
 //!
 //! Architecture (matching macOS `AUToneMeister` to 0 ULP):
-//! 1. Optional scalar input gain (`powf(10, input_gain_db / 20)`).
+//! 1. Optional scalar input gain (`expf(input_gain_db * ln(10)/20)`).
 //! 2. All active static slots FIRST in strict slot order inside one multi-channel
 //!    `BiquadmSetup` (`vDSP_biquadm`). When there are no dynamic slots and
 //!    `n_sec > 0`, `phase_flip_mask` is folded into section 0 `[b0, b1, b2]` so
 //!    zero samples preserve their `+0.0f` sign bit.
 //! 3. All active dynamic slots (`DynamicPeaking`, `DynamicLowShelf`,
 //!    `DynamicHighShelf`) AFTER static slots in strict slot order:
-//!    - `DynamicPeaking` (type 15): parallel `BP(f0, Q)` with mono `L + R` BP
-//!      sidechain, block-RMS + 1-pole AR (`enable_ar = true`) or full-rate 4-pole
-//!      1-decade Bedrosian/Weaver elliptic Hilbert + 16-sample ZOH hop
-//!      (`enable_ar = false`), 44-knot `[-100, 0] dB` Uniform Cubic B-Spline LUT,
-//!      and 3-tier float32 `20 Hz` `Biquad3Tier` linear-gain smoother.
-//!    - `DynamicLowShelf` (type 17): mono `L + R` `LP2(f0)` sidechain + elliptic
-//!      Hilbert at `f0 / sqrt(20)` (16-sample ZOH hop), 44-knot Cubic B-Spline
-//!      LUT, 3-tier `20 Hz` `Biquad3Tier` smoother, 1024-sample boxcar pole
-//!      target `K_p = K / mean(G)`, and 961-sample quadratic output crossfade.
+//!    - `DynamicPeaking` (type 15): parallel `BP(f0, Q)` (`BiquadmSetup`) with
+//!      mono `L + R` BP sidechain, block-RMS + 1-pole AR (`enable_ar = true`) or
+//!      full-rate 2+2 RBJ allpass Hilbert (`alpha = sin(w0)*sinh(0.5/0.37)`,
+//!      `0.5*fh` / `2.0*fh`) + 16-sample ZOH hop (`enable_ar = false`), 44-knot
+//!      `[-100, 0] dB` Uniform Cubic B-Spline LUT in linear gain, and 20 Hz RBJ
+//!      `Q = 0.707` 3-tier float32 TDF-II linear-gain smoother.
+//!    - `DynamicLowShelf` (type 17): mono `L + R` `LP2(f0)` (`BiquadmSetup`)
+//!      sidechain + 2+2 RBJ allpass Hilbert at `sqrt(20 * f0)` (16-sample ZOH hop),
+//!      44-knot linear-gain Cubic B-Spline LUT, 20 Hz RBJ smoother, 1024-sample
+//!      boxcar pole target `K_p = tan(K / max(1, mean(G)))`, 961-sample quadratic
+//!      output crossfade, and float32 TDF-II LP1.
 //!    - `DynamicHighShelf` (type 18): fleet dynamic high-shelf support.
-//! 4. Optional `output_gain_db` and remaining `phase_flip_mask` scaling.
-//! 5. For `mvsc`-morphed banks (`!morph_from_taper_db && mvsc > 0`), applies the
+//! 4. On purely static banks (`!has_morph && dyn_slots.is_empty()`), applies the
+//!    1920-sample (`40 ms` at `48 kHz`) 32-frame chunked quadratic startup
+//!    self-crossfade matching `vDSP_vramp`/`vDSP_vsadd`/`vDSP_vsq`/`vDSP_vmul`/`vDSP_vadd`.
+//! 5. Optional `output_gain_db` and remaining `phase_flip_mask` scaling.
+//! 6. For `mvsc`-morphed banks (`!morph_from_taper_db && mvsc > 0`), applies the
 //!    1920-sample (`40 ms` at `48 kHz`) quadratic startup crossfade
 //!    `w(n) = (n / 1920)^2` from the unmorphed base bank to the morphed bank.
 
@@ -42,8 +47,16 @@ const DEFAULT_ALG_VER: i32 = 1;
 const DYN17_BOXCAR_LEN: usize = 1024;
 /// Exact `10 * log10(2)` / `20 * log10(sqrt(2))` offset for mono `L + R` sidechain.
 const HALF_POWER_DB: f64 = 3.010_299_956_639_812;
-/// Exact `1 / sqrt(2)` matching `stage08_tone3.c`.
-const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+/// Exact `1 / sqrt(2)` matching `stage08_tone3.c` (`0.7071067811865476`).
+const INV_SQRT2: f64 = f64::from_bits(0x3fe6_a09e_667f_3bce);
+/// Exact `(float)(log(10.0) / 20.0)` (`0x3debc607`).
+const LN10_DIV_20: f32 = (std::f64::consts::LN_10 / 20.0) as f32;
+/// Exact `(float)(log(10.0) / 40.0)`.
+const LN10_DIV_40: f32 = (std::f64::consts::LN_10 / 40.0) as f32;
+/// Portable exact macOS ARM64 `cosf(atan2f(0.0f, -1.0f) * 0.5f)` (`0x33a22169`).
+const COS_HALF_ATAN2_NEG: f32 = f32::from_bits(0x33a2_2169);
+/// Portable exact macOS ARM64 `sinf(atan2f(0.0f, -1.0f) * 0.5f)` (`1.0f32`).
+const SIN_HALF_ATAN2_NEG: f32 = 1.0f32;
 
 #[inline]
 fn is_dynamic_type(ft: ToneFilterType) -> bool {
@@ -59,7 +72,7 @@ fn is_dynamic_type(ft: ToneFilterType) -> bool {
 fn gain_db_to_f32(db: f64) -> f32 {
     let dbf = db as f32;
     if dbf != 0.0f32 {
-        apple_libm::powf(10.0f32, dbf / 20.0f32)
+        apple_libm::expf(dbf * LN10_DIV_20)
     } else {
         1.0f32
     }
@@ -68,6 +81,32 @@ fn gain_db_to_f32(db: f64) -> f32 {
 // =========================================================================
 // 1. Static biquad coefficient designers (1:1 with stage08_tone3.c + fleet)
 // =========================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct Cpx {
+    re: f32,
+    im: f32,
+}
+
+#[inline]
+fn blt_cpx(s: Cpx) -> Cpx {
+    let nr = 1.0f32 + s.re;
+    let ni = s.im;
+    let dr = 1.0f32 - s.re;
+    let di = -s.im;
+    let d2 = dr.mul_add(dr, di * di);
+    let inv = 1.0f32 / d2;
+    Cpx {
+        re: nr.mul_add(dr, ni * di) * inv,
+        im: ni.mul_add(dr, -(nr * di)) * inv,
+    }
+}
+
+#[inline]
+fn blt_real_a1(w: f32) -> f32 {
+    let z = blt_cpx(Cpx { re: -w, im: 0.0f32 });
+    -z.re
+}
 
 #[derive(Clone, Copy, Debug)]
 struct BiquadSec {
@@ -108,9 +147,9 @@ impl BiquadSec {
     }
 }
 
-/// Type 9 (`ScalarGain`): `[f32(10^(g/20)), 0, 0, 0, 0]`.
+/// Type 9 (`ScalarGain`): `[expf(g * ln(10)/20), 0, 0, 0, 0]`.
 fn design_gain(gain_db: f32, dst: &mut Vec<BiquadSec>) {
-    let g = apple_libm::powf(10.0f32, gain_db / 20.0f32);
+    let g = apple_libm::expf(gain_db * LN10_DIV_20);
     dst.push(BiquadSec::new(g as f64, 0.0, 0.0, 0.0, 0.0));
 }
 
@@ -150,8 +189,9 @@ fn design_butterworth(f0: f32, order: i32, is_hp: bool, fs: f64, dst: &mut Vec<B
     }
 }
 
-/// Type 1 (`Peaking`): impulse-invariant `exp2f` poles + Vicanek 3-point magnitude matching
-/// at `w = 0, pi/3, 2*pi/3` + exact double-precision cut inversion `1 / H_boost`.
+/// Type 1 (`Peaking`): 0-ULP normalized analog prototype + complex-polar `sqrt` poles +
+/// float32 complex-division `|H_a(fs/6)|`, `|H_a(fs/3)|` + 3-point double matching +
+/// exact double-precision cut inversion `1 / H_boost`.
 fn design_peaking(
     f0: f32,
     q: f32,
@@ -160,120 +200,125 @@ fn design_peaking(
     fs: f32,
     dst: &mut Vec<BiquadSec>,
 ) {
-    if gain_db == 0.0f32 || !q.is_finite() || q <= 0.0f32 {
+    if !q.is_finite() || q <= 0.0f32 || !f0.is_finite() || f0 <= 0.0f32 || !gain_db.is_finite() {
         dst.push(BiquadSec::identity());
         return;
     }
-    const LOG2EF: f32 = std::f32::consts::LOG2_E;
     let inv = gain_db < 0.0f32;
     let g = gain_db.abs();
-    let g_lin = apple_libm::powf(10.0f32, 0.05f32 * g);
-    let a_lin = g_lin.sqrt();
+    let g_lin = apple_libm::expf(g * LN10_DIV_20);
+    let a_lin = apple_libm::expf(g * LN10_DIV_40);
     let qp = if alg_ver == 0 { q * g_lin } else { q * a_lin };
-
     let w0 = (2.0 * PID * (f0 as f64) / (fs as f64)) as f32;
-    let sig = w0 / (2.0f32 * qp);
-    let sw = sig / w0;
-    let a1 = if sw <= 1.0f32 {
-        -2.0f32
-            * apple_libm::exp2f(-sig * LOG2EF)
-            * apple_libm::cosf(w0 * (1.0f32 - sw * sw).sqrt())
+
+    let hb = 0.5f32 / qp;
+    let hb2 = hb * hb;
+    let disc_p = hb2 - 1.0f32;
+    let (sdr, sdi) = if disc_p >= 0.0f32 {
+        (disc_p.sqrt(), 0.0f32)
     } else {
-        -2.0f32 * apple_libm::exp2f(-sig * LOG2EF) * (w0 * (sw * sw - 1.0f32).sqrt()).cosh()
+        let r = (-disc_p).sqrt();
+        (r * COS_HALF_ATAN2_NEG, r * SIN_HALF_ATAN2_NEG)
     };
-    let a2 = apple_libm::exp2f(-2.0f32 * sig * LOG2EF);
-
-    const S32: f32 = 0.866_025_403_784_438_6f32;
-    let r1 = (1.0f32 + 0.5f32 * a1) - 0.5f32 * a2;
-    let i1 = S32 * (a1 + a2);
-    let r2 = (1.0f32 - 0.5f32 * a1) - 0.5f32 * a2;
-    let i2 = S32 * (a1 - a2);
-    let a1f = i1.mul_add(i1, r1 * r1);
-    let a2f = i2.mul_add(i2, r2 * r2);
-
-    let w1 = PIF / 3.0f32;
-    let w2 = (2.0f32 * PIF) / 3.0f32;
-    let d1 = (-w1).mul_add(w1, w0 * w0);
-    let d2 = (-w2).mul_add(w2, w0 * w0);
-    let (h1, h2) = if alg_ver == 0 {
-        let n1 = (w0 * w1) / q;
-        let k1 = (w0 * w1) / qp;
-        let n2 = (w0 * w2) / q;
-        let k2 = (w0 * w2) / qp;
-        (
-            (n1.mul_add(n1, d1 * d1) / k1.mul_add(k1, d1 * d1)).sqrt(),
-            (n2.mul_add(n2, d2 * d2) / k2.mul_add(k2, d2 * d2)).sqrt(),
-        )
+    let z1r = w0 * (-hb + sdr);
+    let z1i = w0 * sdi;
+    let z2r = w0 * (-hb - sdr);
+    let z2i = w0 * (-sdi);
+    let a1f = if disc_p >= 0.0f32 {
+        -(apple_libm::expf(z1r) + apple_libm::expf(z2r))
     } else {
-        let n1 = ((w0 * w1) * a_lin) / q;
-        let k1 = (w0 * w1) / (q * a_lin);
-        let n2 = ((w0 * w2) * a_lin) / q;
-        let k2 = (w0 * w2) / (q * a_lin);
-        (
-            (n1.mul_add(n1, d1 * d1) / k1.mul_add(k1, d1 * d1)).sqrt(),
-            (n2.mul_add(n2, d2 * d2) / k2.mul_add(k2, d2 * d2)).sqrt(),
-        )
+        let p1r = apple_libm::expf(z1r) * apple_libm::cosf(z1i);
+        let p2r = apple_libm::expf(z2r) * apple_libm::cosf(z2i);
+        -(p1r + p2r)
     };
+    let a2f = apple_libm::expf(z1r + z2r);
 
-    let s0d = 1.0 + (a1 as f64) + (a2 as f64);
-    let m0d = s0d * s0d;
-    let m1d = (a1f as f64) * ((h1 as f64) * (h1 as f64));
-    let m2d = (a2f as f64) * ((h2 as f64) * (h2 as f64));
-    let b1_cap = (m0d - 2.0 * m1d) + 2.0 * m2d;
-    let b2_cap = (2.0 * m1d - (4.0 / 3.0) * m0d) - (2.0 / 3.0) * m2d;
-    if b1_cap < 0.0 {
+    let b1_a = g_lin / qp;
+    let a1_a = 1.0f32 / qp;
+    let mut hs = [0.0f32; 2];
+    for (m, h_out) in hs.iter_mut().enumerate() {
+        let r = (if m == 0 { fs / 6.0f32 } else { fs / 3.0f32 }) / f0;
+        let r2 = r * r;
+        let dd = 1.0f32 - r2;
+        let nn = b1_a * r;
+        let nd = a1_a * r;
+        let nd2 = nd * nd;
+        let den2 = dd.mul_add(dd, nd2);
+        let invd = 1.0f32 / den2;
+        let nn_nd = nn * nd;
+        let zr = dd.mul_add(dd, nn_nd) * invd;
+        let nnd = nn * dd;
+        let zi = (-dd).mul_add(nd, nnd) * invd;
+        let zr2 = zr * zr;
+        *h_out = zi.mul_add(zi, zr2).sqrt();
+    }
+
+    const S32D: f64 = 0.866_025_403_784_438_6;
+    let a1 = a1f as f64;
+    let a2 = a2f as f64;
+    let r1 = (1.0 + 0.5 * a1) - 0.5 * a2;
+    let i1 = S32D * (a1 + a2);
+    let a1_sq = r1 * r1 + i1 * i1;
+    let r2 = (1.0 - 0.5 * a1) - 0.5 * a2;
+    let i2 = S32D * (a1 - a2);
+    let a2_sq = r2 * r2 + i2 * i2;
+    let m1 = (a1_sq * (hs[0] as f64)) * (hs[0] as f64);
+    let m2 = (a2_sq * (hs[1] as f64)) * (hs[1] as f64);
+    let s0f = (1.0f32 + a1f) + a2f;
+    let s0 = (1.0 + a1) + a2;
+    let rad1 = (s0 * s0 + 2.0 * (m2 - m1)) as f32;
+    let b1f = 0.5f32 * (s0f - (if rad1 > 0.0f32 { rad1 } else { 0.0f32 }).sqrt());
+    let w = s0 - (b1f as f64);
+    let t = s0 + (b1f as f64);
+    let disc = 3.0 * (4.0 * m1 - t * t);
+    let b2f = (((3.0 * w) as f32) - ((if disc > 0.0 { disc } else { 0.0 }) as f32).sqrt()) / 6.0f32;
+    let b0d = w - (b2f as f64);
+
+    if !b0d.is_finite() || b0d == 0.0 {
         dst.push(BiquadSec::identity());
         return;
     }
-    let s_b1 = b1_cap.sqrt();
-    let wd = 0.5 * (s0d + s_b1);
-    let b1d = 0.5 * (s0d - s_b1);
-    let disc = wd * wd + b2_cap;
-    if disc < 0.0 {
-        dst.push(BiquadSec::identity());
-        return;
-    }
-    let b0d = 0.5 * (wd + disc.sqrt());
-    let b2d = wd - b0d;
 
     if inv {
         dst.push(BiquadSec::new(
             1.0 / b0d,
-            (a1 as f64) / b0d,
-            (a2 as f64) / b0d,
-            b1d / b0d,
-            b2d / b0d,
+            a1 / b0d,
+            a2 / b0d,
+            (b1f as f64) / b0d,
+            (b2f as f64) / b0d,
         ));
     } else {
-        dst.push(BiquadSec::new(b0d, b1d, b2d, a1 as f64, a2 as f64));
+        dst.push(BiquadSec::new(
+            (b0d as f32) as f64,
+            b1f as f64,
+            b2f as f64,
+            a1,
+            a2,
+        ));
     }
 }
 
-/// Type 2 (`FirstOrderShelf`) & Type 0 (`BandShelf` edges): Continuous-order Butterworth Shelf.
-#[allow(clippy::too_many_arguments)]
+/// Type 2 (`FirstOrderShelf`) & Type 0 (`BandShelf` edges): Unified 0-ULP Continuous-Order
+/// Butterworth Shelf (`blt_cpx` + `blt_real_a1` + remainder-last).
 fn design_cont_shelf(
     f_a: f32,
     f_b: f32,
     gain_db: f32,
     max_order: i32,
     fs: f64,
-    rev_pairs: bool,
-    split_n1: bool,
-    rem_first: bool,
     dst: &mut Vec<BiquadSec>,
 ) {
     if gain_db == 0.0f32 {
         return;
     }
     let is_hs = f_a > f_b;
-    let f_hi = if is_hs { f_a as f64 } else { f_b as f64 };
+    let mut f_hi = if is_hs { f_a as f64 } else { f_b as f64 };
     let f_lo = if is_hs { f_b as f64 } else { f_a as f64 };
-    let mut ratio = f_hi / f_lo;
-    if ratio <= 1.0 {
-        ratio = 1.0001;
+    if f_hi <= f_lo {
+        f_hi = f_lo * 1.0001;
     }
 
-    let mut n_ord = (gain_db as f64).abs() / (3.0 * ratio.log2());
+    let mut n_ord = (gain_db as f64).abs() / (3.0 * (f_hi.ln() - f_lo.ln()) / 2.0_f64.ln());
     if n_ord < 1.0 {
         n_ord = 1.0;
     }
@@ -281,48 +326,32 @@ fn design_cont_shelf(
         n_ord = max_order as f64;
     }
 
-    let wc = (PID * (f_lo * f_hi).sqrt() / fs).tan();
-    let g_lin = 10.0_f64.powf((gain_db as f64) / 20.0);
+    let wcd = (PID * (f_lo * f_hi).sqrt() / fs).tan();
+    let gd = 10.0_f64.powf((gain_db as f64) / 20.0);
+    let start_cnt = dst.len();
 
-    if n_ord <= 1.0 + 1e-12 && split_n1 {
-        let a_lin = g_lin.sqrt();
-        if is_hs {
-            let d0 = 1.0 / a_lin + wc;
-            let d1 = 1.0 + wc;
-            dst.push(BiquadSec::new(
-                (1.0 + wc) / d0,
-                (wc - 1.0) / d0,
-                0.0,
-                (wc - 1.0 / a_lin) / d0,
-                0.0,
-            ));
-            dst.push(BiquadSec::new(
-                (a_lin + wc) / d1,
-                (wc - a_lin) / d1,
-                0.0,
-                (wc - 1.0) / d1,
-                0.0,
-            ));
+    if n_ord <= 1.0 + 1e-12 {
+        let ad = gd.sqrt();
+        let wcf = wcd as f32;
+        let (wz, wp) = if is_hs {
+            ((wcd / ad) as f32, (wcd * ad) as f32)
         } else {
-            let wp = wc / a_lin;
-            let wz = wc * a_lin;
-            let d0 = 1.0 + wp;
-            let d1 = 1.0 + wc;
-            dst.push(BiquadSec::new(
-                (1.0 + wc) / d0,
-                (wc - 1.0) / d0,
-                0.0,
-                (wp - 1.0) / d0,
-                0.0,
-            ));
-            dst.push(BiquadSec::new(
-                (1.0 + wz) / d1,
-                (wz - 1.0) / d1,
-                0.0,
-                (wc - 1.0) / d1,
-                0.0,
-            ));
+            let af = ad as f32;
+            (wcf * af, wcf * (1.0f32 / af))
+        };
+        let z1 = blt_real_a1(wz);
+        let a1 = blt_real_a1(wp);
+        let h_nyq = (1.0f32 - z1) / (1.0f32 - a1);
+        let mut b0 = 1.0f32 / h_nyq;
+        let mut b1 = z1 / h_nyq;
+        if is_hs {
+            let gf = gd as f32;
+            b0 *= gf;
+            b1 *= gf;
         }
+        dst.push(BiquadSec::new(b0 as f64, b1 as f64, 0.0, a1 as f64, 0.0));
+        let pwc = blt_real_a1(wcf);
+        dst.push(BiquadSec::new(1.0, pwc as f64, 0.0, pwc as f64, 0.0));
         return;
     }
 
@@ -332,32 +361,8 @@ fn design_cont_shelf(
     let n_pairs = m_hi / 2;
     let rem = n_ord - 2.0 * (n_pairs as f64);
 
-    let has_rem = rem.abs() > 1e-12;
-    let rsec = if has_rem {
-        let g_r = g_lin.powf(rem / (2.0 * n_ord));
-        let (wz, wp, sc) = if is_hs {
-            (wc / g_r, wc * g_r, g_lin.powf(rem / n_ord))
-        } else {
-            (wc * g_r, wc / g_r, 1.0)
-        };
-        let dp = 1.0 + wp;
-        BiquadSec::new(
-            sc * (1.0 + wz) / dp,
-            sc * (wz - 1.0) / dp,
-            0.0,
-            (wp - 1.0) / dp,
-            0.0,
-        )
-    } else {
-        BiquadSec::identity()
-    };
-
-    if rem_first && has_rem {
-        dst.push(rsec);
-    }
-
-    for idx in 0..n_pairs {
-        let k = if rev_pairs { n_pairs - 1 - idx } else { idx };
+    let ad_p = gd.powf(1.0 / (2.0 * n_ord));
+    for k in 0..n_pairs {
         let mut th_lo = if m_lo > 0 {
             PID * ((m_lo - 2 * k - 1) as f64) / (2.0 * (m_lo as f64))
         } else {
@@ -371,26 +376,54 @@ fn design_cont_shelf(
             th_hi = 0.0;
         }
         let th = th_lo + frac * (th_hi - th_lo);
-        let c = 2.0 * th.cos();
-
-        let g_p = g_lin.powf(1.0 / (2.0 * n_ord));
-        let (wz, wp, sc) = if is_hs {
-            (wc / g_p, wc * g_p, g_lin.powf(2.0 / n_ord))
-        } else {
-            (wc * g_p, wc / g_p, 1.0)
+        let wzd = if is_hs { wcd / ad_p } else { wcd * ad_p };
+        let wpd = if is_hs { wcd * ad_p } else { wcd / ad_p };
+        let sz = Cpx {
+            re: (-wzd * th.cos()) as f32,
+            im: (wzd * th.sin()) as f32,
         };
-        let dp = 1.0 + c * wp + wp * wp;
+        let sp = Cpx {
+            re: (-wpd * th.cos()) as f32,
+            im: (wpd * th.sin()) as f32,
+        };
+        let zz = blt_cpx(sz);
+        let zp = blt_cpx(sp);
+        let z1 = -2.0f32 * zz.re;
+        let z2 = zz.re.mul_add(zz.re, zz.im * zz.im);
+        let a1 = -2.0f32 * zp.re;
+        let a2 = zp.re.mul_add(zp.re, zp.im * zp.im);
+        let h_nyq = ((1.0f32 - z1) + z2) / ((1.0f32 - a1) + a2);
+        let b0 = 1.0f32 / h_nyq;
+        let b1 = z1 / h_nyq;
+        let b2 = z2 / h_nyq;
         dst.push(BiquadSec::new(
-            sc * (1.0 + c * wz + wz * wz) / dp,
-            sc * 2.0 * (wz * wz - 1.0) / dp,
-            sc * (1.0 - c * wz + wz * wz) / dp,
-            2.0 * (wp * wp - 1.0) / dp,
-            (1.0 - c * wp + wp * wp) / dp,
+            b0 as f64, b1 as f64, b2 as f64, a1 as f64, a2 as f64,
         ));
     }
 
-    if !rem_first && has_rem {
-        dst.push(rsec);
+    let ad_r = gd.powf(rem / (2.0 * n_ord));
+    let wcf = wcd as f32;
+    let (mut wz_r, mut wp_r) = if is_hs {
+        ((wcd / ad_r) as f32, (wcd * ad_r) as f32)
+    } else {
+        ((wcd * ad_r) as f32, (wcd / ad_r) as f32)
+    };
+    if rem.abs() < 1e-12 {
+        wz_r = wcf;
+        wp_r = wcf;
+    }
+    let z1 = blt_real_a1(wz_r);
+    let a1 = blt_real_a1(wp_r);
+    let h_nyq = (1.0f32 - z1) / (1.0f32 - a1);
+    let b0 = 1.0f32 / h_nyq;
+    let b1 = z1 / h_nyq;
+    dst.push(BiquadSec::new(b0 as f64, b1 as f64, 0.0, a1 as f64, 0.0));
+
+    if is_hs && dst.len() > start_cnt {
+        let gf = gd as f32;
+        dst[start_cnt].b0 = ((dst[start_cnt].b0 as f32) * gf) as f64;
+        dst[start_cnt].b1 = ((dst[start_cnt].b1 as f32) * gf) as f64;
+        dst[start_cnt].b2 = ((dst[start_cnt].b2 as f32) * gf) as f64;
     }
 }
 
@@ -476,28 +509,19 @@ fn design_static_slot(
         }
         ToneFilterType::FirstOrderShelf => {
             if slot.q > 20.0 {
-                design_cont_shelf(
-                    f_hz,
-                    slot.q as f32,
-                    g_db,
-                    DEFAULT_MAX_ORDER,
-                    fs,
-                    true,
-                    true,
-                    false,
-                    dst,
-                );
+                design_cont_shelf(f_hz, slot.q as f32, g_db, DEFAULT_MAX_ORDER, fs, dst);
             } else {
                 dst.push(first_order_highshelf_sec(f_hz as f64, g_db as f64, fs));
             }
         }
         ToneFilterType::BandShelf => {
+            // Low edge (f0, f1, -g) FIRST, high edge (f2, f3, +g) SECOND
             let f0 = f_hz;
             let f1 = slot.q as f32;
             let f2 = slot.order as f32;
             let f3 = slot.threshold_db.unwrap_or(2000.0) as f32;
-            design_cont_shelf(f2, f3, g_db, DEFAULT_MAX_ORDER, fs, false, false, true, dst);
-            design_cont_shelf(f0, f1, -g_db, DEFAULT_MAX_ORDER, fs, false, false, true, dst);
+            design_cont_shelf(f0, f1, -g_db, DEFAULT_MAX_ORDER, fs, dst);
+            design_cont_shelf(f2, f3, g_db, DEFAULT_MAX_ORDER, fs, dst);
         }
         ToneFilterType::LowShelf => {
             dst.push(rbj_lowshelf_sec(f_hz as f64, slot.q, g_db as f64, fs));
@@ -584,54 +608,6 @@ struct DynBq {
 }
 
 impl DynBq {
-    fn new_bp(f0: f64, q: f64, fs: f64) -> Self {
-        let mut s = Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            z1: 0.0,
-            z2: 0.0,
-        };
-        s.set_bp(f0, q, fs);
-        s
-    }
-
-    fn set_bp(&mut self, f0: f64, q: f64, fs: f64) {
-        let k = (PID * f0 / fs).tan();
-        let d = 1.0 + k / q + k * k;
-        self.b0 = (k / q) / d;
-        self.b1 = 0.0;
-        self.b2 = -self.b0;
-        self.a1 = 2.0 * (k * k - 1.0) / d;
-        self.a2 = (1.0 - k / q + k * k) / d;
-    }
-
-    fn new_lp2(fc: f64, q: f64, fs: f64) -> Self {
-        let mut s = Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            z1: 0.0,
-            z2: 0.0,
-        };
-        s.set_lp2(fc, q, fs);
-        s
-    }
-
-    fn set_lp2(&mut self, fc: f64, q: f64, fs: f64) {
-        let k = (PID * fc / fs).tan();
-        let d = 1.0 + k / q + k * k;
-        self.b0 = (k * k) / d;
-        self.b1 = 2.0 * self.b0;
-        self.b2 = self.b0;
-        self.a1 = 2.0 * (k * k - 1.0) / d;
-        self.a2 = (1.0 - k / q + k * k) / d;
-    }
-
     fn new_hp2(fc: f64, q: f64, fs: f64) -> Self {
         let mut s = Self {
             b0: 1.0,
@@ -674,79 +650,90 @@ impl DynBq {
     }
 }
 
-/// 2-path 2+2 real-pole 1-decade (`B = 10`) Bedrosian/Weaver elliptic allpass Hilbert.
-#[derive(Clone, Debug)]
-struct DynHilb {
-    a: [f64; 2],
-    b: [f64; 2],
-    xa1: [f64; 2],
-    ya1: [f64; 2],
-    xb1: [f64; 2],
-    yb1: [f64; 2],
+/// Bilinear BP(f0, Q) coefficients `[b0, b1, b2, a1, a2]`.
+fn bp_coeffs_bilinear(f0: f64, q: f64, fs: f64) -> [f64; 5] {
+    let k = (PID * f0 / fs).tan();
+    let d = 1.0 + k / q + k * k;
+    let b0 = (k / q) / d;
+    [
+        b0,
+        0.0,
+        -b0,
+        2.0 * (k * k - 1.0) / d,
+        (1.0 - k / q + k * k) / d,
+    ]
 }
 
-impl DynHilb {
-    fn new(f_hilb: f64, fs: f64) -> Self {
-        let mut h = Self {
-            a: [0.0; 2],
-            b: [0.0; 2],
-            xa1: [0.0; 2],
-            ya1: [0.0; 2],
-            xb1: [0.0; 2],
-            yb1: [0.0; 2],
-        };
-        h.set_center(f_hilb, fs);
-        h
-    }
-
-    fn set_center(&mut self, f_hilb: f64, fs: f64) {
-        let mut fc = f_hilb;
-        if fc < 10.0 {
-            fc = 10.0;
-        }
-        if fc > 0.2 * fs {
-            fc = 0.2 * fs;
-        }
-        let k = (PID * fc / fs).tan();
-        const R: [f64; 4] = [0.1514, 0.5970, 1.6750, 6.6053];
-        for i in 0..2 {
-            let ta = R[2 * i] * k;
-            let tb = R[2 * i + 1] * k;
-            self.a[i] = (1.0 - ta) / (1.0 + ta);
-            self.b[i] = (1.0 - tb) / (1.0 + tb);
-        }
-    }
-
-    #[inline(always)]
-    fn env2(&mut self, x: f64) -> f64 {
-        let mut va = x;
-        let mut vb = x;
-        for i in 0..2 {
-            let ca = self.a[i];
-            let ya = self.xa1[i] + ca * (self.ya1[i] - va);
-            self.xa1[i] = va;
-            self.ya1[i] = ya;
-            va = ya;
-
-            let cb = self.b[i];
-            let yb = self.xb1[i] + cb * (self.yb1[i] - vb);
-            self.xb1[i] = vb;
-            self.yb1[i] = yb;
-            vb = yb;
-        }
-        0.5 * (va * va + vb * vb)
-    }
+/// Bilinear Butterworth LP2(f0, 1/sqrt(2)) coefficients `[b0, b1, b2, a1, a2]`.
+fn lp2_coeffs_bilinear(f0: f64, fs: f64) -> [f64; 5] {
+    let q = INV_SQRT2;
+    let k = (PID * f0 / fs).tan();
+    let d = 1.0 + k / q + k * k;
+    let b0 = (k * k) / d;
+    [
+        b0,
+        2.0 * b0,
+        b0,
+        2.0 * (k * k - 1.0) / d,
+        (1.0 - k / q + k * k) / d,
+    ]
 }
 
-/// Exact 44-knot `[-100, 0] dB` (`step = 100/43 dB`) Uniform Cubic B-Spline LUT.
+/// RBJ 2nd-order allpass with `alpha = sin(w0) * sinh(0.5 / Q_sinh)`.
+fn ap2_coeffs_sinh(fc: f64, q_sinh: f64, fs: f64) -> [f64; 5] {
+    let w0 = 2.0 * PID * fc / fs;
+    let cw = w0.cos();
+    let sw = w0.sin();
+    let al = sw * (0.5 / q_sinh).sinh();
+    let d = 1.0 + al;
+    let b0 = (1.0 - al) / d;
+    let b1 = -2.0 * cw / d;
+    [b0, b1, 1.0, b1, b0]
+}
+
+/// 2-channel 2+2 RBJ allpass Hilbert quadrature coefficient table (`fA = 0.5*fh, fB = 2.0*fh`).
+fn hilbert_ap2_coeffs(f_hilb: f64, fs: f64) -> [f64; 10] {
+    let fh = f_hilb.clamp(5.0, 10_000.0);
+    let ca = ap2_coeffs_sinh(0.5 * fh, 0.37, fs);
+    let cb = ap2_coeffs_sinh(2.0 * fh, 0.37, fs);
+    [
+        ca[0], ca[1], ca[2], ca[3], ca[4], cb[0], cb[1], cb[2], cb[3], cb[4],
+    ]
+}
+
+fn make_hilbert_ap2(f_hilb: f64, fs: f64) -> BiquadmSetup {
+    let cab = hilbert_ap2_coeffs(f_hilb, fs);
+    BiquadmSetup::new(&cab, 1, 2)
+}
+
+fn update_hilbert_ap2_f32(setup: &mut BiquadmSetup, f_hilb: f64, fs: f64) {
+    let cab = hilbert_ap2_coeffs(f_hilb, fs);
+    let cab_f32 = [
+        cab[0] as f32,
+        cab[1] as f32,
+        cab[2] as f32,
+        cab[3] as f32,
+        cab[4] as f32,
+        cab[5] as f32,
+        cab[6] as f32,
+        cab[7] as f32,
+        cab[8] as f32,
+        cab[9] as f32,
+    ];
+    setup.set_coefficients_f32(&cab_f32, 0, 0, 1, 2);
+}
+
+/// Exact 44-knot `[-100, 0] dB` (`step = 100/43 dB`) Uniform Cubic B-Spline LUT
+/// evaluated in LINEAR GAIN at each knot prior to spline weighting.
 #[inline]
-fn dyn_gain_db_bsp3(
+fn dyn_gain_lin_bsp3(
     lvl_db: f64,
     thresh_db: f64,
     slope: f64,
     g_max_abs: f64,
     is_up: bool,
-) -> f64 {
+    is_down: bool,
+) -> f32 {
     const STEP: f64 = 100.0 / 43.0;
     let mut pos = (lvl_db + 100.0) / STEP;
     if pos < 0.0 {
@@ -758,11 +745,12 @@ fn dyn_gain_db_bsp3(
     let k = pos.floor() as i32;
     let t = pos - (k as f64);
     let om = 1.0 - t;
-    let w0 = om * om * om / 6.0;
-    let w1 = (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0;
-    let w2 = (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0;
-    let w3 = t * t * t / 6.0;
-    let ws = [w0, w1, w2, w3];
+    let ws = [
+        om * om * om / 6.0,
+        (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0,
+        (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0,
+        t * t * t / 6.0,
+    ];
     let mut acc = 0.0;
     for (j, &wj) in ws.iter().enumerate() {
         let mut idx = k + (j as i32) - 1;
@@ -784,15 +772,16 @@ fn dyn_gain_db_bsp3(
         if raw > g_max_abs {
             raw = g_max_abs;
         }
-        acc += wj * raw;
+        let g_lin = 10.0_f64.powf((if is_down { -raw } else { raw }) / 20.0);
+        acc += wj * g_lin;
     }
-    acc
+    acc as f32
 }
 
-/// 3-tier vectorized float32 TDF-II biquad (`8 -> 4 -> scalar`) matching
-/// `dynbq3_init_lp2` / `dynbq3_process` in `stage08_tone3.c` to 0 ULP, including
-/// the exact initial state `(z1 = init_val * (1 - b0), z2 = init_val * (b2 - a2))`
-/// required to hit the exact float32 deadband steady state under `bs >= 8 / 4..7 / 1..3`.
+/// Exact 20 Hz AUToneMeister linear-gain smoother:
+/// RBJ type=13 LP2 (`alpha = sin(w0) * sinh(0.5 / 0.707)`) at `fc = 20.0 Hz, Q = 0.707`,
+/// float32-truncated coeffs into 3-tier float32 TDF-II, initialized to exact unity
+/// TDF-II steady state matching `dynbq3_init_smoother_20hz` / `dynbq3_process` to 0 ULP.
 #[derive(Clone, Debug)]
 struct DynBq3 {
     b0: f32,
@@ -808,29 +797,22 @@ struct DynBq3 {
 }
 
 impl DynBq3 {
-    fn identity() -> Self {
-        Self {
-            b0: 1.0,
-            b1: 0.0,
-            b2: 0.0,
-            a1: 0.0,
-            a2: 0.0,
-            h: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            c1: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            c2: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
-    fn init_lp2(fc: f64, q: f64, fs: f64, init_val: f32, bs: usize) -> Self {
-        let k = (PID * fc / fs).tan();
-        let d = 1.0 + k / q + k * k;
-        let b0 = ((k * k) / d) as f32;
-        let b1 = 2.0f32 * b0;
-        let b2 = b0;
-        let a1 = (2.0 * (k * k - 1.0) / d) as f32;
-        let a2 = ((1.0 - k / q + k * k) / d) as f32;
+    fn init_smoother_20hz(fs: f64, init_val: f32) -> Self {
+        let w0 = 2.0 * PID * 20.0 / fs;
+        let cw = w0.cos();
+        let sw = w0.sin();
+        let al = sw * (0.5_f64 / 0.707_f64).sinh();
+        let d = 1.0 + al;
+        let b0d = (1.0 - cw) / (2.0 * d);
+        let b1d = 2.0 * b0d;
+        let b2d = b0d;
+        let a1d = -2.0 * cw / d;
+        let a2d = (1.0 - al) / d;
+        let b0 = b0d as f32;
+        let b1 = b1d as f32;
+        let b2 = b2d as f32;
+        let a1 = a1d as f32;
+        let a2 = a2d as f32;
 
         let (bd0, bd1, bd2, ad1, ad2) = (b0 as f64, b1 as f64, b2 as f64, a1 as f64, a2 as f64);
         let mut h = [0.0f32; 8];
@@ -838,12 +820,12 @@ impl DynBq3 {
         let mut c2 = [0.0f32; 8];
 
         let (mut z1d, mut z2d) = (0.0f64, 0.0f64);
-        for k in 0..8 {
+        for (k, hk) in h.iter_mut().enumerate() {
             let x = if k == 0 { 1.0 } else { 0.0 };
             let y = bd0 * x + z1d;
             z1d = bd1 * x - ad1 * y + z2d;
             z2d = bd2 * x - ad2 * y;
-            h[k] = y as f32;
+            *hk = y as f32;
         }
         z1d = 1.0;
         z2d = 0.0;
@@ -862,7 +844,10 @@ impl DynBq3 {
             *c2k = y as f32;
         }
 
-        let mut bq = Self {
+        let z1 = ((init_val as f64) * (bd1 + bd2 - ad1 - ad2)) as f32;
+        let z2 = ((init_val as f64) * (bd2 - ad2)) as f32;
+
+        Self {
             b0,
             b1,
             b2,
@@ -871,23 +856,9 @@ impl DynBq3 {
             h,
             c1,
             c2,
-            z1: init_val * (1.0f32 - b0),
-            z2: init_val * (b2 - a2),
-        };
-        let wbs = if bs >= 8 {
-            8
-        } else if bs >= 4 {
-            4
-        } else {
-            1
-        };
-        let win = [init_val; 8];
-        let mut wout = [0.0f32; 8];
-        let n_iter = 24_000 / wbs;
-        for _ in 0..n_iter {
-            bq.process(&win[..wbs], &mut wout[..wbs]);
+            z1,
+            z2,
         }
-        bq
     }
 
     fn process(&mut self, input: &[f32], out: &mut [f32]) {
@@ -981,8 +952,46 @@ fn pick_sidechain_channels(ch_mask: u32, n_ch: usize) -> (usize, Option<usize>) 
 // =========================================================================
 
 #[derive(Clone, Debug)]
+struct DynScratch {
+    sc_in: Vec<f32>,
+    sc_out: Vec<f32>,
+    ha_out: Vec<f32>,
+    hb_out: Vec<f32>,
+    gin: Vec<f32>,
+    gout: Vec<f32>,
+    au_out: Vec<Vec<f32>>,
+}
+
+impl DynScratch {
+    fn new(has_dyn: bool, n_ch: usize) -> Self {
+        if has_dyn {
+            Self {
+                sc_in: vec![0.0_f32; MAX_SCRATCH],
+                sc_out: vec![0.0_f32; MAX_SCRATCH],
+                ha_out: vec![0.0_f32; MAX_SCRATCH],
+                hb_out: vec![0.0_f32; MAX_SCRATCH],
+                gin: vec![0.0_f32; MAX_SCRATCH],
+                gout: vec![0.0_f32; MAX_SCRATCH],
+                au_out: (0..n_ch).map(|_| vec![0.0_f32; MAX_SCRATCH]).collect(),
+            }
+        } else {
+            Self {
+                sc_in: Vec::new(),
+                sc_out: Vec::new(),
+                ha_out: Vec::new(),
+                hb_out: Vec::new(),
+                gin: Vec::new(),
+                gout: Vec::new(),
+                au_out: Vec::new(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct DynPeakingState {
     slot_idx: usize,
+    n_ch: usize,
     ch_mask: u32,
     sc0: usize,
     sc1: Option<usize>,
@@ -994,15 +1003,14 @@ struct DynPeakingState {
     att_ms: f64,
     rel_ms: f64,
     ar_en: bool,
-    bp_sc: DynBq,
-    bp_ch: Vec<DynBq>,
-    hb: DynHilb,
+    bp_sc: BiquadmSetup,
+    bp_au: BiquadmSetup,
+    ap_hb: Option<BiquadmSetup>,
     lp_g: DynBq3,
-    settled: bool,
+    ar_inited: bool,
     a_att: f64,
     a_rel: f64,
     env: f64,
-    env2: f64,
     cur_gt: f32,
     sample_pos: usize,
 }
@@ -1019,9 +1027,17 @@ impl DynPeakingState {
         let rel_ms = (cfg.release_ms.unwrap_or(0.0) as f32) as f64;
         let slope = if ratio > 0.0 { 1.0 - 1.0 / ratio } else { 0.0 };
         let (sc0, sc1) = pick_sidechain_channels(cfg.channel_mask, n_ch);
-        let bp = DynBq::new_bp(f0, q, fs);
+
+        let c_bp = bp_coeffs_bilinear(f0, q, fs);
+        let au_ch = n_ch.max(1);
+        let mut c_bp_all = Vec::with_capacity(au_ch * 5);
+        for _ in 0..au_ch {
+            c_bp_all.extend_from_slice(&c_bp);
+        }
+
         Self {
             slot_idx,
+            n_ch,
             ch_mask: cfg.channel_mask,
             sc0,
             sc1,
@@ -1033,35 +1049,60 @@ impl DynPeakingState {
             att_ms,
             rel_ms,
             ar_en,
-            bp_sc: bp.clone(),
-            bp_ch: vec![bp; n_ch],
-            hb: DynHilb::new(f0, fs),
-            lp_g: DynBq3::identity(),
-            settled: false,
+            bp_sc: BiquadmSetup::new(&c_bp, 1, 1),
+            bp_au: BiquadmSetup::new(&c_bp_all, 1, au_ch),
+            ap_hb: if ar_en {
+                None
+            } else {
+                Some(make_hilbert_ap2(f0, fs))
+            },
+            lp_g: DynBq3::init_smoother_20hz(fs, 1.0f32),
+            ar_inited: false,
             a_att: 0.0,
             a_rel: 0.0,
             env: 0.0,
-            env2: 0.0,
             cur_gt: 1.0f32,
             sample_pos: 0,
         }
     }
 
-    fn apply_morph(&mut self, f_hz: f32, g_db: f32, fs: f64) {
+    fn apply_morph(&mut self, f_hz: f32, g_db: f32, fs: f64, is_initial: bool) {
         self.f0 = f_hz as f64;
         self.g_db_max = g_db as f64;
-        self.bp_sc.set_bp(self.f0, self.q, fs);
-        for bp in &mut self.bp_ch {
-            bp.set_bp(self.f0, self.q, fs);
+        let c_bp = bp_coeffs_bilinear(self.f0, self.q, fs);
+        if is_initial {
+            self.bp_sc = BiquadmSetup::new(&c_bp, 1, 1);
+            let au_ch = self.n_ch.max(1);
+            let mut c_bp_all = Vec::with_capacity(au_ch * 5);
+            for _ in 0..au_ch {
+                c_bp_all.extend_from_slice(&c_bp);
+            }
+            self.bp_au = BiquadmSetup::new(&c_bp_all, 1, au_ch);
+            if !self.ar_en {
+                self.ap_hb = Some(make_hilbert_ap2(self.f0, fs));
+            }
+        } else {
+            let cf = [
+                c_bp[0] as f32,
+                c_bp[1] as f32,
+                c_bp[2] as f32,
+                c_bp[3] as f32,
+                c_bp[4] as f32,
+            ];
+            self.bp_sc.set_coefficients_f32(&cf, 0, 0, 1, 1);
+            for c in 0..self.n_ch.max(1) {
+                self.bp_au.set_coefficients_f32(&cf, 0, c, 1, 1);
+            }
+            if let Some(ap_hb) = &mut self.ap_hb {
+                update_hilbert_ap2_f32(ap_hb, self.f0, fs);
+            }
         }
-        self.hb.set_center(self.f0, fs);
     }
 
-    fn ensure_settled(&mut self, fs: f64, bs: usize) {
-        if self.settled {
+    fn ensure_ar_coeffs(&mut self, fs: f64, bs: usize) {
+        if self.ar_inited {
             return;
         }
-        self.lp_g = DynBq3::init_lp2(20.0, if self.ar_en { 0.642 } else { 0.651 }, fs, 1.0f32, bs);
         let dt = (bs as f64) / fs;
         self.a_att = if self.att_ms > 0.0 {
             (-dt / (self.att_ms * 1e-3)).exp()
@@ -1073,7 +1114,7 @@ impl DynPeakingState {
         } else {
             0.0
         };
-        self.settled = true;
+        self.ar_inited = true;
     }
 
     fn process(
@@ -1081,24 +1122,41 @@ impl DynPeakingState {
         channels: &mut [&mut [f32]],
         m: usize,
         fs: f64,
-        gin: &mut [f32],
-        gout: &mut [f32],
+        scratch: &mut DynScratch,
     ) {
-        self.ensure_settled(fs, m);
-        let n_ch = channels.len().min(self.bp_ch.len());
+        self.ensure_ar_coeffs(fs, m);
+        let n_ch = channels.len().min(self.n_ch).min(32);
+        if n_ch == 0 || m == 0 {
+            return;
+        }
         let max_cut = self.g_db_max.abs();
         let is_down = self.g_db_max < 0.0;
 
         let sc_offset = if self.sc1.is_some() { HALF_POWER_DB } else { 0.0 };
+        match self.sc1 {
+            Some(c1) => {
+                let s0 = &channels[self.sc0][..m];
+                let s1 = &channels[c1][..m];
+                for k in 0..m {
+                    scratch.sc_in[k] = s0[k] + s1[k];
+                }
+            }
+            None => {
+                scratch.sc_in[..m].copy_from_slice(&channels[self.sc0][..m]);
+            }
+        }
+
+        self.bp_sc.process(
+            &[&scratch.sc_in[..m]],
+            &mut [&mut scratch.sc_out[..m]],
+            m,
+        );
+
         if self.ar_en {
             let mut acc = 0.0_f64;
-            for k in 0..m {
-                let x_sc = match self.sc1 {
-                    Some(c1) => (channels[self.sc0][k] as f64) + (channels[c1][k] as f64),
-                    None => channels[self.sc0][k] as f64,
-                };
-                let sc = self.bp_sc.step(x_sc);
-                acc += sc * sc;
+            for &s_f32 in &scratch.sc_out[..m] {
+                let s = s_f32 as f64;
+                acc += s * s;
             }
             let rms = (acc / (m as f64)).sqrt();
             if rms > self.env {
@@ -1107,37 +1165,61 @@ impl DynPeakingState {
                 self.env = self.a_rel * self.env + (1.0 - self.a_rel) * rms;
             }
             let lvl_db = 20.0 * (self.env + 1e-30).log10() - sc_offset;
-            let clamped = dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, max_cut, false);
-            let gt = 10.0_f64.powf((if is_down { -clamped } else { clamped }) / 20.0) as f32;
-            gin[..m].fill(gt);
+            let gt = dyn_gain_lin_bsp3(lvl_db, self.thresh_db, self.slope, max_cut, false, is_down);
+            scratch.gin[..m].fill(gt);
         } else {
+            if let Some(ap_hb) = &mut self.ap_hb {
+                ap_hb.process(
+                    &[&scratch.sc_out[..m], &scratch.sc_out[..m]],
+                    &mut [&mut scratch.ha_out[..m], &mut scratch.hb_out[..m]],
+                    m,
+                );
+            }
             for k in 0..m {
                 let i = self.sample_pos + k;
-                let x_sc = match self.sc1 {
-                    Some(c1) => (channels[self.sc0][k] as f64) + (channels[c1][k] as f64),
-                    None => channels[self.sc0][k] as f64,
-                };
-                let sc = self.bp_sc.step(x_sc);
-                self.env2 = self.hb.env2(sc);
                 if (i & 15) == 0 {
-                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - sc_offset;
-                    let clamped =
-                        dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, max_cut, false);
-                    self.cur_gt =
-                        10.0_f64.powf((if is_down { -clamped } else { clamped }) / 20.0) as f32;
+                    let ya = scratch.ha_out[k] as f64;
+                    let yb = scratch.hb_out[k] as f64;
+                    let env2 = 0.5 * (ya * ya + yb * yb);
+                    let lvl_db = 10.0 * (env2 + 1e-30).log10() - sc_offset;
+                    self.cur_gt = dyn_gain_lin_bsp3(
+                        lvl_db,
+                        self.thresh_db,
+                        self.slope,
+                        max_cut,
+                        false,
+                        is_down,
+                    );
                 }
-                gin[k] = self.cur_gt;
+                scratch.gin[k] = self.cur_gt;
             }
         }
 
-        self.lp_g.process(&gin[..m], &mut gout[..m]);
+        self.lp_g.process(&scratch.gin[..m], &mut scratch.gout[..m]);
 
-        for k in 0..m {
-            let gl = gout[k] as f64;
-            for c in 0..n_ch {
-                if (self.ch_mask & (1u32 << c)) != 0 {
-                    let x = channels[c][k] as f64;
-                    channels[c][k] = (x + (gl - 1.0) * self.bp_ch[c].step(x)) as f32;
+        let mut in_refs: [&[f32]; 32] = [&[]; 32];
+        for c in 0..n_ch {
+            in_refs[c] = &channels[c][..m];
+        }
+        let mut out_refs: [&mut [f32]; 32] = Default::default();
+        let mut rest = &mut scratch.au_out[..n_ch];
+        for slot in &mut out_refs[..n_ch] {
+            let Some((first, tail)) = rest.split_first_mut() else {
+                break;
+            };
+            *slot = &mut first[..m];
+            rest = tail;
+        }
+        self.bp_au.process(&in_refs[..n_ch], &mut out_refs[..n_ch], m);
+
+        for c in 0..n_ch {
+            if (self.ch_mask & (1u32 << c)) != 0 {
+                let ch = &mut channels[c][..m];
+                let au = &scratch.au_out[c][..m];
+                let gout = &scratch.gout[..m];
+                for k in 0..m {
+                    let gm1 = gout[k] - 1.0f32;
+                    ch[k] += gm1 * au[k];
                 }
             }
         }
@@ -1162,8 +1244,8 @@ struct DynLowShelfState {
     k_coeff: f64,
     kp_old: f64,
     kp_new: f64,
-    z_old: Vec<f64>,
-    z_new: Vec<f64>,
+    z_old: Vec<f32>,
+    z_new: Vec<f32>,
     xfade_len: usize,
     inv_xf: f64,
     xf_pos: usize,
@@ -1171,14 +1253,13 @@ struct DynLowShelfState {
     g_sum: f64,
     g_idx: usize,
     g_cnt: usize,
-    sc_lp: DynBq,
-    hb: DynHilb,
+    sc_lp: BiquadmSetup,
+    ap_hb: Option<BiquadmSetup>,
     lp_g: DynBq3,
-    settled: bool,
+    ar_inited: bool,
     a_att: f64,
     a_rel: f64,
     env: f64,
-    env2: f64,
     cur_gt: f32,
     sample_pos: usize,
 }
@@ -1198,9 +1279,10 @@ impl DynLowShelfState {
         let (sc0, sc1) = pick_sidechain_channels(cfg.channel_mask, n_ch);
 
         let k_coeff = 2.0 * PID * f0 / fs;
-        let kp_init = k_coeff / g_max_lin;
+        let kp_init = (k_coeff / g_max_lin.max(1.0)).tan();
         let xfade_len = (0.02 * fs).round() as usize + 1;
         let inv_xf = 1.0 / ((xfade_len.saturating_sub(1).max(1)) as f64);
+        let c_lp = lp2_coeffs_bilinear(f0, fs);
 
         Self {
             slot_idx,
@@ -1218,8 +1300,8 @@ impl DynLowShelfState {
             k_coeff,
             kp_old: kp_init,
             kp_new: kp_init,
-            z_old: vec![0.0; n_ch],
-            z_new: vec![0.0; n_ch],
+            z_old: vec![0.0_f32; n_ch],
+            z_new: vec![0.0_f32; n_ch],
             xfade_len,
             inv_xf,
             xf_pos: xfade_len,
@@ -1227,14 +1309,17 @@ impl DynLowShelfState {
             g_sum: 0.0,
             g_idx: 0,
             g_cnt: 0,
-            sc_lp: DynBq::new_lp2(f0, INV_SQRT2, fs),
-            hb: DynHilb::new(f0 / 20.0_f64.sqrt(), fs),
-            lp_g: DynBq3::identity(),
-            settled: false,
+            sc_lp: BiquadmSetup::new(&c_lp, 1, 1),
+            ap_hb: if ar_en {
+                None
+            } else {
+                Some(make_hilbert_ap2((20.0 * f0).sqrt(), fs))
+            },
+            lp_g: DynBq3::init_smoother_20hz(fs, 1.0f32),
+            ar_inited: false,
             a_att: 0.0,
             a_rel: 0.0,
             env: 0.0,
-            env2: 0.0,
             cur_gt: g_max_lin as f32,
             sample_pos: 0,
         }
@@ -1246,21 +1331,36 @@ impl DynLowShelfState {
         self.max_boost = if g_db_max > 0.0 { g_db_max } else { 0.0 };
         self.g_max_lin = 10.0_f64.powf(self.max_boost / 20.0);
         self.k_coeff = 2.0 * PID * self.f0 / fs;
-        self.sc_lp.set_lp2(self.f0, INV_SQRT2, fs);
-        self.hb.set_center(self.f0 / 20.0_f64.sqrt(), fs);
+        let c_lp = lp2_coeffs_bilinear(self.f0, fs);
+        let fh = (20.0 * self.f0).sqrt();
         if is_initial {
-            let kp_init = self.k_coeff / self.g_max_lin;
+            self.sc_lp = BiquadmSetup::new(&c_lp, 1, 1);
+            if !self.ar_en {
+                self.ap_hb = Some(make_hilbert_ap2(fh, fs));
+            }
+            let kp_init = (self.k_coeff / self.g_max_lin.max(1.0)).tan();
             self.kp_old = kp_init;
             self.kp_new = kp_init;
             self.cur_gt = self.g_max_lin as f32;
+        } else {
+            let cf = [
+                c_lp[0] as f32,
+                c_lp[1] as f32,
+                c_lp[2] as f32,
+                c_lp[3] as f32,
+                c_lp[4] as f32,
+            ];
+            self.sc_lp.set_coefficients_f32(&cf, 0, 0, 1, 1);
+            if let Some(ap_hb) = &mut self.ap_hb {
+                update_hilbert_ap2_f32(ap_hb, fh, fs);
+            }
         }
     }
 
-    fn ensure_settled(&mut self, fs: f64, bs: usize) {
-        if self.settled {
+    fn ensure_ar_coeffs(&mut self, fs: f64, bs: usize) {
+        if self.ar_inited {
             return;
         }
-        self.lp_g = DynBq3::init_lp2(20.0, 0.651, fs, 1.0f32, bs);
         let dt = (bs as f64) / fs;
         self.a_att = if self.att_ms > 0.0 {
             (-dt / (self.att_ms * 1e-3)).exp()
@@ -1272,7 +1372,7 @@ impl DynLowShelfState {
         } else {
             0.0
         };
-        self.settled = true;
+        self.ar_inited = true;
     }
 
     fn process(
@@ -1280,22 +1380,39 @@ impl DynLowShelfState {
         channels: &mut [&mut [f32]],
         m: usize,
         fs: f64,
-        gin: &mut [f32],
-        gout: &mut [f32],
+        scratch: &mut DynScratch,
     ) {
-        self.ensure_settled(fs, m);
+        self.ensure_ar_coeffs(fs, m);
         let n_ch = channels.len().min(self.z_old.len());
+        if n_ch == 0 || m == 0 {
+            return;
+        }
 
         let sc_offset = if self.sc1.is_some() { HALF_POWER_DB } else { 0.0 };
+        match self.sc1 {
+            Some(c1) => {
+                let s0 = &channels[self.sc0][..m];
+                let s1 = &channels[c1][..m];
+                for k in 0..m {
+                    scratch.sc_in[k] = s0[k] + s1[k];
+                }
+            }
+            None => {
+                scratch.sc_in[..m].copy_from_slice(&channels[self.sc0][..m]);
+            }
+        }
+
+        self.sc_lp.process(
+            &[&scratch.sc_in[..m]],
+            &mut [&mut scratch.sc_out[..m]],
+            m,
+        );
+
         if self.ar_en {
             let mut acc = 0.0_f64;
-            for k in 0..m {
-                let x_sc = match self.sc1 {
-                    Some(c1) => (channels[self.sc0][k] as f64) + (channels[c1][k] as f64),
-                    None => channels[self.sc0][k] as f64,
-                };
-                let sc = self.sc_lp.step(x_sc);
-                acc += sc * sc;
+            for &s_f32 in &scratch.sc_out[..m] {
+                let s = s_f32 as f64;
+                acc += s * s;
             }
             let rms = (acc / (m as f64)).sqrt();
             if rms > self.env {
@@ -1304,40 +1421,44 @@ impl DynLowShelfState {
                 self.env = self.a_rel * self.env + (1.0 - self.a_rel) * rms;
             }
             let lvl_db = 20.0 * (self.env + 1e-30).log10() - sc_offset;
-            let clamped = dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, self.max_boost, true);
-            let gt = 10.0_f64.powf(clamped / 20.0) as f32;
-            gin[..m].fill(gt);
+            let gt =
+                dyn_gain_lin_bsp3(lvl_db, self.thresh_db, self.slope, self.max_boost, true, false);
+            scratch.gin[..m].fill(gt);
         } else {
+            if let Some(ap_hb) = &mut self.ap_hb {
+                ap_hb.process(
+                    &[&scratch.sc_out[..m], &scratch.sc_out[..m]],
+                    &mut [&mut scratch.ha_out[..m], &mut scratch.hb_out[..m]],
+                    m,
+                );
+            }
             for k in 0..m {
                 let i = self.sample_pos + k;
-                let x_sc = match self.sc1 {
-                    Some(c1) => (channels[self.sc0][k] as f64) + (channels[c1][k] as f64),
-                    None => channels[self.sc0][k] as f64,
-                };
-                let sc = self.sc_lp.step(x_sc);
-                self.env2 = self.hb.env2(sc);
                 if (i & 15) == 0 {
-                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - sc_offset;
-                    let clamped = dyn_gain_db_bsp3(
+                    let ya = scratch.ha_out[k] as f64;
+                    let yb = scratch.hb_out[k] as f64;
+                    let env2 = 0.5 * (ya * ya + yb * yb);
+                    let lvl_db = 10.0 * (env2 + 1e-30).log10() - sc_offset;
+                    self.cur_gt = dyn_gain_lin_bsp3(
                         lvl_db,
                         self.thresh_db,
                         self.slope,
                         self.max_boost,
                         true,
+                        false,
                     );
-                    self.cur_gt = 10.0_f64.powf(clamped / 20.0) as f32;
                 }
-                gin[k] = self.cur_gt;
+                scratch.gin[k] = self.cur_gt;
             }
         }
 
-        self.lp_g.process(&gin[..m], &mut gout[..m]);
+        self.lp_g.process(&scratch.gin[..m], &mut scratch.gout[..m]);
 
-        // Advance 1024-sample running boxcar over gout[0..m]
-        for &gv_f32 in &gout[..m] {
+        // Advance 1024-sample running boxcar over gout[0..m] (floor 1.0)
+        for &gv_f32 in &scratch.gout[..m] {
             let mut gv = gv_f32 as f64;
-            if gv < 0.2 {
-                gv = 0.2;
+            if gv < 1.0 {
+                gv = 1.0;
             }
             if self.g_cnt < DYN17_BOXCAR_LEN {
                 self.g_ring[self.g_idx] = gv;
@@ -1353,10 +1474,10 @@ impl DynLowShelfState {
         // Launch a new 961-sample quadratic pole crossfade whenever the previous one finished
         if self.xf_pos >= self.xfade_len {
             let mut g_box = self.g_sum / (self.g_cnt as f64);
-            if g_box < 0.2 {
-                g_box = 0.2;
+            if g_box < 1.0 {
+                g_box = 1.0;
             }
-            self.kp_new = self.k_coeff / g_box;
+            self.kp_new = (self.k_coeff / g_box).tan();
             if self.kp_new < 1e-5 {
                 self.kp_new = 1e-5;
             }
@@ -1367,16 +1488,13 @@ impl DynLowShelfState {
             self.xf_pos = 0;
         }
 
-        let mut pb0o = self.kp_old / (1.0 + self.kp_old);
-        let mut pa1o = (self.kp_old - 1.0) / (1.0 + self.kp_old);
-        let pb0n = self.kp_new / (1.0 + self.kp_new);
-        let pa1n = (self.kp_new - 1.0) / (1.0 + self.kp_new);
+        let mut f_b0o = (self.kp_old / (1.0 + self.kp_old)) as f32;
+        let mut f_a1o = ((self.kp_old - 1.0) / (1.0 + self.kp_old)) as f32;
+        let f_b0n = (self.kp_new / (1.0 + self.kp_new)) as f32;
+        let f_a1n = ((self.kp_new - 1.0) / (1.0 + self.kp_new)) as f32;
 
         for k in 0..m {
-            let mut g_lin = gout[k] as f64;
-            if g_lin < 0.2 {
-                g_lin = 0.2;
-            }
+            let g = scratch.gout[k];
             let do_xf = self.xf_pos < self.xfade_len;
             let w = if do_xf {
                 let u = if self.xf_pos < self.xfade_len - 1 {
@@ -1384,26 +1502,27 @@ impl DynLowShelfState {
                 } else {
                     1.0
                 };
-                u * u
+                (u * u) as f32
             } else {
-                0.0
+                0.0f32
             };
+            let gm1 = g - 1.0f32;
 
             for c in 0..n_ch {
                 if (self.ch_mask & (1u32 << c)) == 0 {
                     continue;
                 }
-                let x = channels[c][k] as f64;
-                let lp_o = pb0o * x + self.z_old[c];
-                self.z_old[c] = pb0o * x - pa1o * lp_o;
+                let x = channels[c][k];
+                let lp_o = f_b0o.mul_add(x, self.z_old[c]);
+                self.z_old[c] = (-f_a1o).mul_add(lp_o, f_b0o * x);
                 let lp = if do_xf {
-                    let lp_n = pb0n * x + self.z_new[c];
-                    self.z_new[c] = pb0n * x - pa1n * lp_n;
-                    (1.0 - w) * lp_o + w * lp_n
+                    let lp_n = f_b0n.mul_add(x, self.z_new[c]);
+                    self.z_new[c] = (-f_a1n).mul_add(lp_n, f_b0n * x);
+                    (1.0f32 - w) * lp_o + w * lp_n
                 } else {
                     lp_o
                 };
-                channels[c][k] = (x + (g_lin - 1.0) * lp) as f32;
+                channels[c][k] = x + gm1 * lp;
             }
 
             if do_xf {
@@ -1411,8 +1530,8 @@ impl DynLowShelfState {
                 if self.xf_pos >= self.xfade_len {
                     self.kp_old = self.kp_new;
                     self.z_old[..n_ch].copy_from_slice(&self.z_new[..n_ch]);
-                    pb0o = pb0n;
-                    pa1o = pa1n;
+                    f_b0o = f_b0n;
+                    f_a1o = f_a1n;
                 }
             }
         }
@@ -1434,14 +1553,13 @@ struct DynHighShelfState {
     rel_ms: f64,
     ar_en: bool,
     sc_hp: DynBq,
-    hb: DynHilb,
+    ap_hb: Option<BiquadmSetup>,
     hs_ch: Vec<DynBq>,
     lp_g: DynBq3,
-    settled: bool,
+    ar_inited: bool,
     a_att: f64,
     a_rel: f64,
     env: f64,
-    env2: f64,
     cur_gt: f32,
     sample_pos: usize,
 }
@@ -1472,31 +1590,39 @@ impl DynHighShelfState {
             rel_ms,
             ar_en,
             sc_hp: DynBq::new_hp2(f0, INV_SQRT2, fs),
-            hb: DynHilb::new(f0, fs),
+            ap_hb: if ar_en {
+                None
+            } else {
+                Some(make_hilbert_ap2(f0, fs))
+            },
             hs_ch: vec![hs; n_ch],
-            lp_g: DynBq3::identity(),
-            settled: false,
+            lp_g: DynBq3::init_smoother_20hz(fs, 1.0f32),
+            ar_inited: false,
             a_att: 0.0,
             a_rel: 0.0,
             env: 0.0,
-            env2: 0.0,
             cur_gt: 1.0f32,
             sample_pos: 0,
         }
     }
 
-    fn apply_morph(&mut self, f_hz: f32, g_db: f32, fs: f64) {
+    fn apply_morph(&mut self, f_hz: f32, g_db: f32, fs: f64, is_initial: bool) {
         self.f0 = f_hz as f64;
         self.g_db_max = g_db as f64;
         self.sc_hp.set_hp2(self.f0, INV_SQRT2, fs);
-        self.hb.set_center(self.f0, fs);
+        if is_initial {
+            if !self.ar_en {
+                self.ap_hb = Some(make_hilbert_ap2(self.f0, fs));
+            }
+        } else if let Some(ap_hb) = &mut self.ap_hb {
+            update_hilbert_ap2_f32(ap_hb, self.f0, fs);
+        }
     }
 
-    fn ensure_settled(&mut self, fs: f64, bs: usize) {
-        if self.settled {
+    fn ensure_ar_coeffs(&mut self, fs: f64, bs: usize) {
+        if self.ar_inited {
             return;
         }
-        self.lp_g = DynBq3::init_lp2(20.0, 0.651, fs, 1.0f32, bs);
         let dt = (bs as f64) / fs;
         self.a_att = if self.att_ms > 0.0 {
             (-dt / (self.att_ms * 1e-3)).exp()
@@ -1508,7 +1634,7 @@ impl DynHighShelfState {
         } else {
             0.0
         };
-        self.settled = true;
+        self.ar_inited = true;
     }
 
     fn process(
@@ -1516,24 +1642,31 @@ impl DynHighShelfState {
         channels: &mut [&mut [f32]],
         m: usize,
         fs: f64,
-        gin: &mut [f32],
-        gout: &mut [f32],
+        scratch: &mut DynScratch,
     ) {
-        self.ensure_settled(fs, m);
+        self.ensure_ar_coeffs(fs, m);
         let n_ch = channels.len().min(self.hs_ch.len());
+        if n_ch == 0 || m == 0 {
+            return;
+        }
         let is_up = self.g_db_max > 0.0;
+        let is_down = !is_up;
         let max_abs = self.g_db_max.abs();
 
         let sc_offset = if self.sc1.is_some() { HALF_POWER_DB } else { 0.0 };
+        for k in 0..m {
+            let x_sc = match self.sc1 {
+                Some(c1) => (channels[self.sc0][k] + channels[c1][k]) as f64,
+                None => channels[self.sc0][k] as f64,
+            };
+            scratch.sc_out[k] = self.sc_hp.step(x_sc) as f32;
+        }
+
         if self.ar_en {
             let mut acc = 0.0_f64;
-            for k in 0..m {
-                let x_sc = match self.sc1 {
-                    Some(c1) => (channels[self.sc0][k] as f64) + (channels[c1][k] as f64),
-                    None => channels[self.sc0][k] as f64,
-                };
-                let sc = self.sc_hp.step(x_sc);
-                acc += sc * sc;
+            for &s_f32 in &scratch.sc_out[..m] {
+                let s = s_f32 as f64;
+                acc += s * s;
             }
             let rms = (acc / (m as f64)).sqrt();
             if rms > self.env {
@@ -1542,34 +1675,42 @@ impl DynHighShelfState {
                 self.env = self.a_rel * self.env + (1.0 - self.a_rel) * rms;
             }
             let lvl_db = 20.0 * (self.env + 1e-30).log10() - sc_offset;
-            let clamped = dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, max_abs, is_up);
-            let gt = 10.0_f64.powf((if is_up { clamped } else { -clamped }) / 20.0) as f32;
-            gin[..m].fill(gt);
+            let gt =
+                dyn_gain_lin_bsp3(lvl_db, self.thresh_db, self.slope, max_abs, is_up, is_down);
+            scratch.gin[..m].fill(gt);
         } else {
+            if let Some(ap_hb) = &mut self.ap_hb {
+                ap_hb.process(
+                    &[&scratch.sc_out[..m], &scratch.sc_out[..m]],
+                    &mut [&mut scratch.ha_out[..m], &mut scratch.hb_out[..m]],
+                    m,
+                );
+            }
             for k in 0..m {
                 let i = self.sample_pos + k;
-                let x_sc = match self.sc1 {
-                    Some(c1) => (channels[self.sc0][k] as f64) + (channels[c1][k] as f64),
-                    None => channels[self.sc0][k] as f64,
-                };
-                let sc = self.sc_hp.step(x_sc);
-                self.env2 = self.hb.env2(sc);
                 if (i & 15) == 0 {
-                    let lvl_db = 10.0 * (self.env2 + 1e-30).log10() - sc_offset;
-                    let clamped =
-                        dyn_gain_db_bsp3(lvl_db, self.thresh_db, self.slope, max_abs, is_up);
-                    self.cur_gt =
-                        10.0_f64.powf((if is_up { clamped } else { -clamped }) / 20.0) as f32;
+                    let ya = scratch.ha_out[k] as f64;
+                    let yb = scratch.hb_out[k] as f64;
+                    let env2 = 0.5 * (ya * ya + yb * yb);
+                    let lvl_db = 10.0 * (env2 + 1e-30).log10() - sc_offset;
+                    self.cur_gt = dyn_gain_lin_bsp3(
+                        lvl_db,
+                        self.thresh_db,
+                        self.slope,
+                        max_abs,
+                        is_up,
+                        is_down,
+                    );
                 }
-                gin[k] = self.cur_gt;
+                scratch.gin[k] = self.cur_gt;
             }
         }
 
-        self.lp_g.process(&gin[..m], &mut gout[..m]);
+        self.lp_g.process(&scratch.gin[..m], &mut scratch.gout[..m]);
 
         for k in 0..m {
             if (k & 15) == 0 {
-                let g_db = 20.0 * (gout[k] as f64).max(1e-6).log10();
+                let g_db = 20.0 * (scratch.gout[k] as f64).max(1e-6).log10();
                 for c in 0..n_ch {
                     if (self.ch_mask & (1u32 << c)) != 0 {
                         self.hs_ch[c].set_first_order_hs(self.f0, g_db, fs);
@@ -1605,9 +1746,9 @@ impl DynSlot {
 
     fn apply_morph(&mut self, f_hz: f32, g_db: f32, fs: f64, is_initial: bool) {
         match self {
-            Self::Peaking(s) => s.apply_morph(f_hz, g_db, fs),
+            Self::Peaking(s) => s.apply_morph(f_hz, g_db, fs, is_initial),
             Self::LowShelf(s) => s.apply_morph(f_hz, g_db, fs, is_initial),
-            Self::HighShelf(s) => s.apply_morph(f_hz, g_db, fs),
+            Self::HighShelf(s) => s.apply_morph(f_hz, g_db, fs, is_initial),
         }
     }
 
@@ -1616,13 +1757,12 @@ impl DynSlot {
         channels: &mut [&mut [f32]],
         m: usize,
         fs: f64,
-        gin: &mut [f32],
-        gout: &mut [f32],
+        scratch: &mut DynScratch,
     ) {
         match self {
-            Self::Peaking(s) => s.process(channels, m, fs, gin, gout),
-            Self::LowShelf(s) => s.process(channels, m, fs, gin, gout),
-            Self::HighShelf(s) => s.process(channels, m, fs, gin, gout),
+            Self::Peaking(s) => s.process(channels, m, fs, scratch),
+            Self::LowShelf(s) => s.process(channels, m, fs, scratch),
+            Self::HighShelf(s) => s.process(channels, m, fs, scratch),
         }
     }
 }
@@ -1630,6 +1770,27 @@ impl DynSlot {
 // =========================================================================
 // 4. ToneCore: one full AUToneMeister bank instance
 // =========================================================================
+
+/// Exact 32-element binary-doubling ramp matching macOS ARM64 `vDSP_vramp(&0.0f, &inc, v, 1, 32)`.
+fn init_vramp_32(inc: f32) -> [f32; 32] {
+    let mut v = [0.0f32; 32];
+    for (i, slot) in v[..4].iter_mut().enumerate() {
+        *slot = (i as f32) * inc;
+    }
+    let s4 = 4.0f32 * inc;
+    for i in 0..4 {
+        v[4 + i] = v[i] + s4;
+    }
+    let s8 = 8.0f32 * inc;
+    for i in 0..8 {
+        v[8 + i] = v[i] + s8;
+    }
+    let s16 = 16.0f32 * inc;
+    for i in 0..16 {
+        v[16 + i] = v[i] + s16;
+    }
+    v
+}
 
 #[derive(Clone, Debug)]
 struct ToneCore {
@@ -1642,9 +1803,14 @@ struct ToneCore {
     n_sec: usize,
     biquadm: Option<BiquadmSetup>,
     dyn_slots: Vec<DynSlot>,
-    // Pre-allocated RT scratch (zero allocs in process())
-    gin: Vec<f32>,
-    gout: Vec<f32>,
+    // 1920-sample 32-frame startup quadratic self-crossfade (static banks only, e.g. 08_Tone3)
+    static_xfade_active: bool,
+    ramp_pos: usize,
+    ramp_len: usize,
+    ramp_cinc: f32,
+    ramp_v: [f32; 32],
+    // Pre-allocated RT scratch (zero allocs in steady-state process())
+    dyn_scratch: DynScratch,
     tmp_secs: Vec<BiquadSec>,
     ch_secs: Vec<Vec<BiquadSec>>,
     coeffs_f32: Vec<f32>,
@@ -1658,6 +1824,7 @@ impl ToneCore {
         in_gain: f32,
         out_gain: f32,
         phase_flip_mask: u32,
+        enable_static_xfade: bool,
     ) -> Self {
         let mut dyn_slots = Vec::new();
         for (idx, slot) in slots.iter().enumerate() {
@@ -1749,6 +1916,14 @@ impl ToneCore {
 
         let has_dyn = !dyn_slots.is_empty();
         let coeffs_f32 = vec![0.0_f32; n_sec * n_ch * 5];
+        let ramp_len = (0.04 * sr).round() as usize;
+        let static_xfade_active = enable_static_xfade && !has_dyn && n_sec > 0 && ramp_len > 0;
+        let (ramp_cinc, ramp_v) = if static_xfade_active {
+            let inc = 1.0f32 / (ramp_len as f32);
+            (32.0f32 * inc, init_vramp_32(inc))
+        } else {
+            (0.0f32, [0.0f32; 32])
+        };
 
         Self {
             n_ch,
@@ -1760,15 +1935,19 @@ impl ToneCore {
             n_sec,
             biquadm,
             dyn_slots,
-            gin: if has_dyn { vec![0.0_f32; MAX_SCRATCH] } else { Vec::new() },
-            gout: if has_dyn { vec![0.0_f32; MAX_SCRATCH] } else { Vec::new() },
+            static_xfade_active,
+            ramp_pos: 0,
+            ramp_len,
+            ramp_cinc,
+            ramp_v,
+            dyn_scratch: DynScratch::new(has_dyn, n_ch),
             tmp_secs,
             ch_secs,
             coeffs_f32,
         }
     }
 
-    /// Update all static & dynamic slot parameters for `morph_param` with zero heap allocations.
+    /// Update all static & dynamic slot parameters for `morph_param` (zero heap allocations in steady state).
     fn update_morph(
         &mut self,
         slots: &[ToneSlotConfig],
@@ -1855,7 +2034,48 @@ impl ToneCore {
 
         // Stage 2: All active dynamic slots AFTER static slots in strict slot order
         for dyn_slot in &mut self.dyn_slots {
-            dyn_slot.process(channels, m, self.sr, &mut self.gin, &mut self.gout);
+            dyn_slot.process(channels, m, self.sr, &mut self.dyn_scratch);
+        }
+
+        // Stage 2b: 1920-sample 32-frame startup quadratic self-crossfade on static banks
+        if self.static_xfade_active {
+            let lim = self.ramp_len + 1;
+            let mut k = 0usize;
+            while k < m && self.ramp_pos < lim {
+                let lane = self.ramp_pos & 31;
+                let take = (32 - lane).min(m - k).min(lim - self.ramp_pos);
+                let mut w = [0.0f32; 32];
+                let mut omw = [0.0f32; 32];
+                for i in 0..take {
+                    let vi = self.ramp_v[lane + i];
+                    let wi = vi * vi;
+                    w[i] = wi;
+                    omw[i] = if self.ramp_pos + i < self.ramp_len {
+                        1.0f32 - wi
+                    } else {
+                        0.0f32
+                    };
+                }
+                for ch in channels[..n_ch].iter_mut() {
+                    for i in 0..take {
+                        let y = ch[k + i];
+                        let t1 = y * omw[i];
+                        let t2 = y * w[i];
+                        ch[k + i] = t1 + t2;
+                    }
+                }
+                k += take;
+                self.ramp_pos += take;
+                if (self.ramp_pos & 31) == 0 {
+                    let cinc = self.ramp_cinc;
+                    for v in &mut self.ramp_v {
+                        *v += cinc;
+                    }
+                }
+            }
+            if self.ramp_pos >= lim {
+                self.static_xfade_active = false;
+            }
         }
 
         // Stage 3: Output gain and (if not folded into section 0) phase flip
@@ -1910,7 +2130,15 @@ impl ToneBank {
         let in_gain = gain_db_to_f32(cfg.input_gain_db);
         let out_gain = gain_db_to_f32(cfg.output_gain_db);
 
-        let main_core = ToneCore::new(&slots, n_ch, sr, in_gain, out_gain, cfg.phase_flip_mask);
+        let main_core = ToneCore::new(
+            &slots,
+            n_ch,
+            sr,
+            in_gain,
+            out_gain,
+            cfg.phase_flip_mask,
+            !has_morph,
+        );
         let (old_core, old_buf) = if has_morph && !cfg.morph_from_taper_db {
             (
                 Some(ToneCore::new(
@@ -1920,6 +2148,7 @@ impl ToneBank {
                     in_gain,
                     out_gain,
                     cfg.phase_flip_mask,
+                    false,
                 )),
                 (0..n_ch).map(|_| vec![0.0_f32; MAX_SCRATCH]).collect(),
             )

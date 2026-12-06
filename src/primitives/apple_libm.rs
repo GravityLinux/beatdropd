@@ -3,11 +3,11 @@
 //! `libSystem.B.dylib` and Accelerate `vecLib` single-precision math primitives.
 //!
 //! Only the minimal subset used by the 10-stage acoustic DSP pipeline is ported:
-//! - [`expf`], [`exp2f`]
-//! - [`tanhf`], [`vvtanhf`]
-//! - [`logf`], [`log10f`], [`vvlog10f`]
+//! - [`expf`], [`exp2f`], [`vvexpf`], [`vvexpf_scalar`]
+//! - [`vvtanhf`]
+//! - [`log10f`], [`vvlog10f_scalar`]
 //! - [`sinf`], [`cosf`]
-//! - [`powf`], [`hypotf`]
+//! - [`powf`]
 //!
 //! Every FMA (`mul_add`) and non-FMA (`a * b + c`) boundary is preserved
 //! verbatim so outputs match the macOS ARM64 C99 reference to literal 0 ULP.
@@ -271,6 +271,75 @@ pub fn exp2f(x: f32) -> f32 {
     const E1: f64 = f64::from_bits(0x3fe62e4453e10400); // 0x1.62e4453e10400p-1
     const E2: f64 = f64::from_bits(0x3fcebfbdff280000); // 0x1.ebfbdff280000p-3
     (scale * r.mul_add(r.mul_add(E2, E1), 1.0)) as f32
+}
+
+#[inline(always)]
+fn scale_exp2_f32(p: f32, ki: i32) -> f32 {
+    if ki > 127 {
+        let s1 = f32::from_bits(((64 + 127) as u32) << 23);
+        let s2 = f32::from_bits((((ki - 64) + 127) as u32) << 23);
+        (p * s1) * s2
+    } else if ki < -126 {
+        let s1 = f32::from_bits(((-64 + 127) as u32) << 23);
+        let s2 = f32::from_bits((((ki + 64) + 127) as u32) << 23);
+        (p * s1) * s2
+    } else {
+        p * f32::from_bits(((ki + 127) as u32) << 23)
+    }
+}
+
+/// Bit-exact macOS ARM64 Accelerate `vvexpf` (single element).
+///
+/// Uses floor range reduction with 11-bit `LN2_HI` (`0x3f318000`) +
+/// 24-bit `LN2_LO` (`0xb95e8083`) and degree-6 FMA Horner on `[0, ln 2)`.
+#[inline(always)]
+pub fn vvexpf_scalar(x: f32) -> f32 {
+    let ux = x.to_bits();
+    let ax = ux & 0x7fff_ffff;
+    if ax >= 0x7f80_0000 {
+        if ax > 0x7f80_0000 {
+            return x + x;
+        }
+        return if (ux & 0x8000_0000) != 0 {
+            0.0
+        } else {
+            f32::INFINITY
+        };
+    }
+    if x > f32::from_bits(0x42b1_7217) {
+        return f32::INFINITY;
+    }
+    if x < f32::from_bits(0xc2cf_f1b4) {
+        return 0.0;
+    }
+
+    const INV_LN2: f32 = f32::from_bits(0x3fb8_aa3b);
+    const LN2_HI: f32 = f32::from_bits(0x3f31_8000);
+    const LN2_LO: f32 = f32::from_bits(0xb95e_8083);
+    const C2: f32 = f32::from_bits(0x3f00_0001);
+    const C3: f32 = f32::from_bits(0x3e2a_a92b);
+    const C4: f32 = f32::from_bits(0x3d2a_ee9a);
+    const C5: f32 = f32::from_bits(0x3c04_5bfb);
+    const C6: f32 = f32::from_bits(0x3aea_6bc0);
+
+    let kf = (x * INV_LN2).floor();
+    let ki = kf as i32;
+    let r = (-kf).mul_add(LN2_LO, (-kf).mul_add(LN2_HI, x));
+
+    let p = C6.mul_add(r, C5);
+    let p = p.mul_add(r, C4);
+    let p = p.mul_add(r, C3);
+    let p = p.mul_add(r, C2);
+    let p = p.mul_add(r, 1.0);
+    let p = p.mul_add(r, 1.0);
+    scale_exp2_f32(p, ki)
+}
+
+/// Bit-exact macOS ARM64 Accelerate `vvexpf`.
+pub fn vvexpf(out: &mut [f32], input: &[f32]) {
+    for (o, &x) in out.iter_mut().zip(input.iter()) {
+        *o = vvexpf_scalar(x);
+    }
 }
 
 // =========================================================================
