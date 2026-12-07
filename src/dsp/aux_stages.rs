@@ -274,10 +274,10 @@ impl StageVarEq {
             return;
         }
         let v = mvsc.clamp(0.0, 1.0);
-        if let Some(prev) = self.last_mvsc {
-            if (v - prev).abs() < 1e-4 {
-                return;
-            }
+        if let Some(prev) = self.last_mvsc
+            && (v - prev).abs() < 1e-4
+        {
+            return;
         }
         self.last_mvsc = Some(v);
 

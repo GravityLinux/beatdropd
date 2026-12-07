@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Clean-room bit-exact pure-Rust port of Stage `09_ControlFreak` (`AUControlFreak` / `cfrk`),
+//! Clean-room bit-exact pure-Rust implementation of Stage `09_ControlFreak` (`AUControlFreak` / `cfrk`),
 //! covering `ControlFreakLF` (woofer), `ControlFreakHF` (tweeter), and arbitrary masked channel sets.
 //!
-//! 1:1 port of `stages/stage09_cfrk.c` using only `crate::primitives::*` and
-//! `crate::config::*` with zero `unsafe` and zero real-time heap allocations
-//! for block sizes `n <= 2048`.
+//! Uses only `crate::primitives::*` and `crate::config::*` with zero `unsafe` and
+//! zero real-time heap allocations for block sizes `n <= 2048`.
 
 #![allow(clippy::needless_range_loop)]
 
@@ -526,12 +525,12 @@ impl Stage09ControlFreak {
         if m == 0 || channels.is_empty() {
             return;
         }
-        let n = channels[self.ch_indices[0]].len();
-        if n == 0 {
-            return;
-        }
         // Guard against runtime channel slice being shorter than configured mask
         if self.ch_indices.iter().any(|&idx| idx >= channels.len()) {
+            return;
+        }
+        let n = channels[self.ch_indices[0]].len();
+        if n == 0 {
             return;
         }
 
@@ -602,13 +601,7 @@ impl Stage09ControlFreak {
             let omr = 1.0f32 - r_blk;
             self.det_d = omr.mul_add(d_blk - self.det_d, self.det_d);
 
-            let mut s_db = 0.5f32 * (self.det_d + 30.0f32);
-            if s_db > 0.0f32 {
-                s_db = 0.0f32;
-            }
-            if s_db < -5.0f32 {
-                s_db = -5.0f32;
-            }
+            let s_db = (0.5f32 * (self.det_d + 30.0f32)).clamp(-5.0f32, 0.0f32);
             let blk_scale = if blk_pk > self.max_sat_lin {
                 self.max_sat_lin / blk_pk
             } else {
@@ -777,10 +770,8 @@ impl Stage09ControlFreak {
             let mut dpos = self.lim_delay_pos;
             for i in 0..n {
                 for c in 0..m {
-                    let o = self.lim_delay[c][dpos];
-                    self.lim_delay[c][dpos] = self.scratch.bufs[c][i];
-                    self.scratch.bufs[c][i] = o;
-                    if !blk_active && o.abs() > t_eff {
+                    std::mem::swap(&mut self.lim_delay[c][dpos], &mut self.scratch.bufs[c][i]);
+                    if !blk_active && self.scratch.bufs[c][i].abs() > t_eff {
                         blk_active = true;
                     }
                 }
@@ -867,11 +858,7 @@ fn apply_waveshaper_slice(sat_flavor: u32, sat_clamp: f32, sat_poly: &[f32; 4], 
     match sat_flavor {
         0 => {
             for x in buf.iter_mut() {
-                if *x > 1.0f32 {
-                    *x = 1.0f32;
-                } else if *x < -1.0f32 {
-                    *x = -1.0f32;
-                }
+                *x = x.clamp(-1.0f32, 1.0f32);
             }
         }
         1 => {

@@ -18,6 +18,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 
@@ -143,17 +144,6 @@ impl AudioPace {
         buf[8..16].copy_from_slice(&self.seq.to_le_bytes());
         buf
     }
-
-    #[allow(dead_code)]
-    pub fn from_bytes(buf: &[u8; PACE_BYTES]) -> io::Result<Self> {
-        if buf[0..4] != PACE_MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad pace magic"));
-        }
-        Ok(Self {
-            flags: u32::from_le_bytes(buf[4..8].try_into().unwrap()),
-            seq: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
-        })
-    }
 }
 
 fn poll_readable(fd: i32, timeout_ms: i32) -> io::Result<bool> {
@@ -173,17 +163,34 @@ fn poll_readable(fd: i32, timeout_ms: i32) -> io::Result<bool> {
     Ok(ret > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
 }
 
-fn read_exact_with_timeout(stream: &mut UnixStream, dst: &mut [u8], timeout_ms: i32) -> io::Result<bool> {
+fn read_exact_with_timeout(
+    stream: &mut UnixStream,
+    dst: &mut [u8],
+    timeout_ms: i32,
+) -> io::Result<bool> {
     let mut got = 0usize;
+    let mut body_deadline: Option<Instant> = None;
     while got < dst.len() {
-        let wait = if got == 0 { timeout_ms } else { 10 };
+        let wait = if got == 0 {
+            timeout_ms
+        } else {
+            let dl = *body_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(10));
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(false);
+            }
+            rem.as_millis().clamp(1, 10) as i32
+        };
         if !poll_readable(stream.as_raw_fd(), wait)? {
             return Ok(false);
         }
         match stream.read(&mut dst[got..]) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "client closed")),
             Ok(n) => got += n,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
                 continue;
             }
             Err(e) => return Err(e),
@@ -217,10 +224,10 @@ impl UnixAudioServer {
         mvsc_bits: Arc<AtomicU64>,
         client_muted: Arc<AtomicBool>,
     ) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
@@ -399,8 +406,16 @@ impl AudioInputSource for UnixAudioServer {
             let base = f * 8;
             let l = f32::from_le_bytes(self.raw_buf[base..base + 4].try_into().unwrap());
             let r = f32::from_le_bytes(self.raw_buf[base + 4..base + 8].try_into().unwrap());
-            left[f] = if l.is_finite() { l } else { 0.0 };
-            right[f] = if r.is_finite() { r } else { 0.0 };
+            left[f] = if l.is_finite() {
+                l.clamp(-16.0, 16.0)
+            } else {
+                0.0
+            };
+            right[f] = if r.is_finite() {
+                r.clamp(-16.0, 16.0)
+            } else {
+                0.0
+            };
         }
         if copy_n < frames {
             left[copy_n..frames].fill(0.0);
@@ -519,8 +534,24 @@ impl UnixAudioClient {
         // Drain any pending pace acks without blocking the PipeWire RT callback.
         let _ = self.stream.set_nonblocking(true);
         let mut pbuf = [0u8; PACE_BYTES];
-        while self.stream.read(&mut pbuf).is_ok() {}
+        let mut peer_eof = false;
+        loop {
+            match self.stream.read(&mut pbuf) {
+                Ok(0) => {
+                    peer_eof = true;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
         let _ = self.stream.set_nonblocking(false);
+        if peer_eof {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "daemon closed audio socket",
+            ));
+        }
         Ok(())
     }
 }

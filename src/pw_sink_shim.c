@@ -163,16 +163,19 @@ static void on_process(void *data)
     struct spa_buffer *buf = b->buffer;
     if (buf->n_datas > 0 && buf->datas[0].data && buf->datas[0].chunk) {
         const struct spa_chunk *chunk = buf->datas[0].chunk;
+        const uint32_t maxsize = buf->datas[0].maxsize;
         const uint32_t stride = 2 * sizeof(float);
-        uint32_t n_frames = chunk->size / stride;
-        const uint8_t *base = (const uint8_t *)buf->datas[0].data + chunk->offset;
-        if (n_frames > 0 && ctx->cb) {
-            ctx->cb(ctx->userdata,
-                    (const float *)base,
-                    n_frames,
-                    ctx->mvsc,
-                    true,
-                    ctx->muted);
+        if (chunk->offset <= maxsize && chunk->size <= maxsize - chunk->offset) {
+            uint32_t n_frames = chunk->size / stride;
+            const uint8_t *base = (const uint8_t *)buf->datas[0].data + chunk->offset;
+            if (n_frames > 0 && ctx->cb) {
+                ctx->cb(ctx->userdata,
+                        (const float *)base,
+                        n_frames,
+                        ctx->mvsc,
+                        true,
+                        ctx->muted);
+            }
         }
     }
 

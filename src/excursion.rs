@@ -106,7 +106,6 @@ impl ExcursionModel {
 
     /// Update live voice-coil resistance from validated closed-loop V/I sense
     /// (matching macOS SysID -> LSM live R_dc coupling while never dropping below cold R_dc).
-    #[allow(dead_code)]
     pub fn update_closed_loop_rdc(&mut self, r_live_ohms: f64) {
         if !r_live_ohms.is_finite() {
             return;
@@ -118,7 +117,6 @@ impl ExcursionModel {
     }
 
     /// Reset live voice-coil resistance back to conservative cold R_dc on V/I dropout (C7 fix).
-    #[allow(dead_code)]
     pub fn reset_cold_rdc(&mut self) {
         if (self.rdc_ohms - self.rdc_cold_ohms).abs() > 1e-6 {
             self.recompute_coeffs(self.rdc_cold_ohms);

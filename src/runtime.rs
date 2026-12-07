@@ -5,7 +5,7 @@
 //! - Zero C library dependencies (`libc` + standard Linux `<uapi/sound/asound.h>` ioctls only).
 //! - Fail-closed hardware ownership: locks ALSA `"Speaker Volume Unlock"` (`0xdec1be16` strict
 //!   50 ms hard-IRQ watchdog) before opening the speaker PCM (`8-20 ms` short ring).
-//! - Auto-mutes hardware amps (`ELEM_WRITE(0)`) during idle silence (`> 500 ms` below `-100 dBFS`)
+//! - Auto-mutes hardware amps (`ELEM_WRITE(0)`) during idle silence (`> 3 s` below `-100 dBFS`)
 //!   to drop shared SDZ / save power, and wakes cleanly on audio activity.
 //! - Renews the kernel watchdog on every audio period (`~5.33 ms` << `50 ms` deadline).
 //! - Offloads `thermal_state.json` `fsync()` persistence and `/run/beatdropd/control.sock`
@@ -14,7 +14,7 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -94,7 +94,6 @@ impl Default for RuntimeOptions {
 }
 
 #[derive(Debug, Error)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum RuntimeError {
     #[error("lease error: {0}")]
     Lease(#[from] LeaseError),
@@ -161,16 +160,15 @@ pub fn pack_planar_to_s32(channels: &[&[f32]], out: &mut [i32]) {
     let frames = channels[0].len();
     debug_assert_eq!(out.len(), frames * n_ch);
     const SCALE: f64 = 2_147_483_647.0;
-    for f in 0..frames {
-        let base = f * n_ch;
-        for c in 0..n_ch {
-            let s = channels[c][f];
+    for (f, out_frame) in out.chunks_exact_mut(n_ch).enumerate().take(frames) {
+        for (dst, ch) in out_frame.iter_mut().zip(channels.iter()) {
+            let s = ch[f];
             let clamped = if s.is_finite() {
                 (s as f64).clamp(-1.0, 1.0)
             } else {
                 0.0
             };
-            out[base + c] = (clamped * SCALE).round() as i32;
+            *dst = (clamped * SCALE).round() as i32;
         }
     }
 }
@@ -184,23 +182,21 @@ pub fn pack_planar_to_s24_lsb32(channels: &[&[f32]], out: &mut [i32]) {
     let frames = channels[0].len();
     debug_assert_eq!(out.len(), frames * n_ch);
     const SCALE: f64 = 8_388_607.0;
-    for f in 0..frames {
-        let base = f * n_ch;
-        for c in 0..n_ch {
-            let s = channels[c][f];
+    for (f, out_frame) in out.chunks_exact_mut(n_ch).enumerate().take(frames) {
+        for (dst, ch) in out_frame.iter_mut().zip(channels.iter()) {
+            let s = ch[f];
             let clamped = if s.is_finite() {
                 (s as f64).clamp(-1.0, 1.0)
             } else {
                 0.0
             };
             let v = (clamped * SCALE).round() as i32;
-            out[base + c] = v.clamp(-8_388_608, 8_388_607);
+            *dst = v.clamp(-8_388_608, 8_388_607);
         }
     }
 }
 
 /// De-interleave stereo `f32` samples into planar `(left, right)`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn unpack_interleaved_f32_stereo(src: &[f32], left: &mut [f32], right: &mut [f32]) {
     let frames = left.len().min(right.len()).min(src.len() / 2);
     for f in 0..frames {
@@ -212,7 +208,6 @@ pub fn unpack_interleaved_f32_stereo(src: &[f32], left: &mut [f32], right: &mut 
 }
 
 /// De-interleave stereo `S32_LE` samples into normalized planar `f32` `[-1.0, 1.0]`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn unpack_interleaved_s32_stereo(src: &[i32], left: &mut [f32], right: &mut [f32]) {
     let frames = left.len().min(right.len()).min(src.len() / 2);
     const INV: f32 = 1.0 / 2_147_483_648.0;
@@ -223,7 +218,6 @@ pub fn unpack_interleaved_s32_stereo(src: &[i32], left: &mut [f32], right: &mut 
 }
 
 /// De-interleave stereo `S16_LE` samples into normalized planar `f32` `[-1.0, 1.0]`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn unpack_interleaved_s16_stereo(src: &[i16], left: &mut [f32], right: &mut [f32]) {
     let frames = left.len().min(right.len()).min(src.len() / 2);
     const INV: f32 = 1.0 / 32_768.0;
@@ -242,19 +236,18 @@ pub fn parse_mvsc_command(line: &str) -> Option<f64> {
             return Some(v.clamp(0.0, 1.0));
         }
     }
-    if trimmed.starts_with('{') {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(v) = val.get("mvsc").and_then(|x| x.as_f64()) {
-                if v.is_finite() {
-                    return Some(v.clamp(0.0, 1.0));
-                }
-            }
-        }
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(v) = val.get("mvsc").and_then(|x| x.as_f64())
+        && v.is_finite()
+    {
+        return Some(v.clamp(0.0, 1.0));
     }
     None
 }
 
 /// Generic real-time audio processing & watchdog loop (runs on Linux ALSA or deterministic tests).
+#[allow(clippy::too_many_arguments)]
 pub fn run_rt_loop<L, I, O, S>(
     cfg: &DeviceConfig,
     pipeline: &mut SpeakerPipeline,
@@ -291,7 +284,7 @@ where
     let (snap_tx, snap_rx) = mpsc::sync_channel::<ThermalSnapshot>(1);
     let persist_handle = thread::spawn(move || {
         while let Ok(snap) = snap_rx.recv() {
-            if let Err(e) = save_snapshot_atomic(&state_path_bg, &snap) {
+            if let Err(e) = snap.save_atomic(&state_path_bg) {
                 error!(error = %e, path = %state_path_bg.display(), "failed to persist thermal snapshot; flagging fail-closed");
                 persist_failed_bg.store(true, Ordering::Release);
             }
@@ -328,10 +321,7 @@ where
             error!("background thermal persistence failed; muting and failing closed");
             loop_result = Err(RuntimeError::ThermalPersist {
                 path: opts.state_path.clone(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "periodic thermal snapshot write failed",
-                ),
+                source: std::io::Error::other("periodic thermal snapshot write failed"),
             });
             break;
         }
@@ -441,7 +431,7 @@ where
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let dirty_snap = pipeline.safety().snapshot_with_clean(now_s, false);
-                if let Err(source) = save_snapshot_atomic(&opts.state_path, &dirty_snap) {
+                if let Err(source) = dirty_snap.save_atomic(&opts.state_path) {
                     error!(
                         error = %source,
                         path = %opts.state_path.display(),
@@ -640,7 +630,7 @@ where
     }
 
     // Fail-closed teardown: always stop PCM and mute hardware before flushing thermal state.
-    if let Some(src) = sense.as_deref_mut() {
+    if let Some(src) = sense {
         src.drop_stream();
     }
     let _ = output.drop_stream();
@@ -658,7 +648,7 @@ where
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let dirty = pipeline.safety().snapshot_with_clean(now_s, false);
-        let _ = save_snapshot_atomic(&opts.state_path, &dirty);
+        let _ = dirty.save_atomic(&opts.state_path);
     }
 
     loop_result
@@ -673,31 +663,6 @@ fn check_fatal_faults<L: SpeakerLease>(lease: &L) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-fn save_snapshot_atomic(path: &Path, snap: &ThermalSnapshot) -> std::io::Result<()> {
-    use std::fs::{self, File};
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let json = serde_json::to_vec_pretty(snap)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(&json)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Zero-dependency Linux `<uapi/sound/asound.h>` ALSA PCM & Control Runtime
 // ---------------------------------------------------------------------------
@@ -705,14 +670,16 @@ fn save_snapshot_atomic(path: &Path, snap: &ThermalSnapshot) -> std::io::Result<
 #[cfg(target_os = "linux")]
 pub mod linux_rt {
     use std::fs::{File, OpenOptions};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::mem::size_of;
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
+    use std::time::Duration;
 
     use tracing::{info, warn};
 
@@ -1442,21 +1409,31 @@ pub mod linux_rt {
                 warn!(path = %sock_path.display(), "could not bind control socket");
                 return;
             };
+            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
             let _ = listener.set_nonblocking(true);
             while !shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let reader = BufReader::new(match stream.try_clone() {
-                            Ok(s) => s,
-                            Err(_) => continue,
-                        });
-                        for line in reader.lines().map_while(Result::ok) {
-                            if let Some(v) = parse_mvsc_command(&line) {
-                                mvsc_bits.store(v.to_bits(), Ordering::Relaxed);
-                                let _ = writeln!(stream, "{{\"ok\":true,\"mvsc\":{v:.4}}}");
-                            } else if line.trim() == "status" {
-                                let cur = f64::from_bits(mvsc_bits.load(Ordering::Relaxed));
-                                let _ = writeln!(stream, "{{\"ok\":true,\"mvsc\":{cur:.4}}}");
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                        let Ok(cloned) = stream.try_clone() else {
+                            continue;
+                        };
+                        let mut reader = BufReader::new(cloned);
+                        let mut line = String::new();
+                        for _ in 0..16 {
+                            line.clear();
+                            match reader.by_ref().take(256).read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if let Some(v) = parse_mvsc_command(&line) {
+                                        mvsc_bits.store(v.to_bits(), Ordering::Relaxed);
+                                        let _ = writeln!(stream, "{{\"ok\":true,\"mvsc\":{v:.4}}}");
+                                    } else if line.trim() == "status" {
+                                        let cur = f64::from_bits(mvsc_bits.load(Ordering::Relaxed));
+                                        let _ = writeln!(stream, "{{\"ok\":true,\"mvsc\":{cur:.4}}}");
+                                    }
+                                }
                             }
                         }
                     }

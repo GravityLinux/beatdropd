@@ -89,16 +89,16 @@ impl Stage10ResonanceComp {
     /// - `apply_delay == true`: runs biquad -> ring-buffer delay -> `+ 0.0f32` (`-0.0 -> +0.0`).
     pub fn process(&mut self, channels: &mut [&mut [f32]], apply_delay: bool) {
         let limit = channels.len().min(self.biquads.len()).min(32);
-        for c in 0..limit {
+        for (c, ch_slot) in channels.iter_mut().enumerate().take(limit) {
             if (self.channel_mask & (1u32 << c)) == 0 {
                 continue;
             }
-            let ch = &mut *channels[c];
+            let ch = &mut **ch_slot;
 
-            if !self.is_identity {
-                if let Some(bq) = self.biquads[c].as_mut() {
-                    bq.process_inplace(ch);
-                }
+            if !self.is_identity
+                && let Some(bq) = self.biquads[c].as_mut()
+            {
+                bq.process_inplace(ch);
             }
 
             if apply_delay {

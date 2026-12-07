@@ -29,8 +29,9 @@ mod volt;
 mod xtc;
 
 use crate::config::{ConfigError, DeviceConfig, DspStageConfig};
-use crate::safety::{ChannelTelemetry, SafetyEngine};
-use crate::thermal::ThermalSnapshot;
+use crate::safety::{SafetyEngine, ViSenseSlice};
+
+pub type StageTapFn<'f> = dyn FnMut(&'static str, &[&[f32]]) + 'f;
 
 use self::aux_stages::{
     StageBuzz, StageDelay, StageGain, StageLowFlow, StageMatrix, StageRoute, StageVarEq,
@@ -49,14 +50,14 @@ const MAX_BLOCK_FRAMES: usize = 2048;
 #[derive(Debug)]
 enum GenericStage {
     Route(StageRoute),
-    Norm(Stage01Norm),
-    VirtBass(Stage02VirtBass),
-    ToneBank(ToneBank),
-    Xtc(Stage04Xtc),
-    VarEq(StageVarEq),
+    Norm(Box<Stage01Norm>),
+    VirtBass(Box<Stage02VirtBass>),
+    ToneBank(Box<ToneBank>),
+    Xtc(Box<Stage04Xtc>),
+    VarEq(Box<StageVarEq>),
     VolumeTaper(Stage06VolumeTaper),
-    MbComp(Stage07Comp),
-    ControlFreak(Stage09ControlFreak),
+    MbComp(Box<Stage07Comp>),
+    ControlFreak(Box<Stage09ControlFreak>),
     Matrix(StageMatrix),
     Delay(StageDelay),
     Gain(StageGain),
@@ -94,21 +95,27 @@ impl SpeakerPipeline {
                     max_ch = max_ch.max(cur_ch);
                     GenericStage::Route(StageRoute::new(c))
                 }
-                DspStageConfig::Norm(c) => GenericStage::Norm(Stage01Norm::new(c, cur_ch, sr)),
+                DspStageConfig::Norm(c) => {
+                    GenericStage::Norm(Box::new(Stage01Norm::new(c, cur_ch, sr)))
+                }
                 DspStageConfig::VirtBass(c) => {
-                    GenericStage::VirtBass(Stage02VirtBass::new(c, cur_ch, sr))
+                    GenericStage::VirtBass(Box::new(Stage02VirtBass::new(c, cur_ch, sr)))
                 }
                 DspStageConfig::ToneBank(c) => {
-                    GenericStage::ToneBank(ToneBank::new(c, cur_ch, sr))
+                    GenericStage::ToneBank(Box::new(ToneBank::new(c, cur_ch, sr)))
                 }
-                DspStageConfig::Xtc(c) => GenericStage::Xtc(Stage04Xtc::new(c, sr)),
-                DspStageConfig::VarEq(c) => GenericStage::VarEq(StageVarEq::new(c, cur_ch, sr)),
+                DspStageConfig::Xtc(c) => GenericStage::Xtc(Box::new(Stage04Xtc::new(c, sr))),
+                DspStageConfig::VarEq(c) => {
+                    GenericStage::VarEq(Box::new(StageVarEq::new(c, cur_ch, sr)))
+                }
                 DspStageConfig::VolumeTaper(c) => {
                     GenericStage::VolumeTaper(Stage06VolumeTaper::new(c, cur_ch, sr))
                 }
-                DspStageConfig::MbComp(c) => GenericStage::MbComp(Stage07Comp::new(c, cur_ch, sr)),
+                DspStageConfig::MbComp(c) => {
+                    GenericStage::MbComp(Box::new(Stage07Comp::new(c, cur_ch, sr)))
+                }
                 DspStageConfig::ControlFreak(c) => {
-                    GenericStage::ControlFreak(Stage09ControlFreak::new(c, cur_ch, sr))
+                    GenericStage::ControlFreak(Box::new(Stage09ControlFreak::new(c, cur_ch, sr)))
                 }
                 DspStageConfig::Matrix(c) => {
                     cur_ch = c.matrix.len();
@@ -157,7 +164,7 @@ impl SpeakerPipeline {
         in_r: &[f32],
         out_drivers: &mut [&mut [f32]],
         mvsc: f64,
-        vi_sense: Option<&[Option<(&[f32], &[f32])>]>,
+        vi_sense: ViSenseSlice<'_>,
     ) {
         self.process_block_with_taps(in_l, in_r, out_drivers, mvsc, vi_sense, None);
     }
@@ -170,8 +177,8 @@ impl SpeakerPipeline {
         in_r: &[f32],
         out_drivers: &mut [&mut [f32]],
         mvsc: f64,
-        vi_sense: Option<&[Option<(&[f32], &[f32])>]>,
-        mut tap: Option<&mut dyn FnMut(&'static str, &[&[f32]])>,
+        vi_sense: ViSenseSlice<'_>,
+        mut tap: Option<&mut StageTapFn<'_>>,
     ) {
         let n = in_l.len();
         assert_eq!(in_r.len(), n);
@@ -195,16 +202,12 @@ impl SpeakerPipeline {
                     .iter_mut()
                     .map(|ch| &mut ch[off..off + len])
                     .collect();
-                let sub_vi_storage: Option<Vec<Option<(&[f32], &[f32])>>> = vi_sense.map(|sl| {
+                let sub_vi_storage = vi_sense.map(|sl| {
                     sl.iter()
                         .map(|opt| opt.map(|(v, i)| (&v[off..off + len], &i[off..off + len])))
-                        .collect()
+                        .collect::<Vec<_>>()
                 });
-                let sub_tap: Option<&mut dyn FnMut(&'static str, &[&[f32]])> =
-                    match tap.as_deref_mut() {
-                        Some(cb) => Some(cb),
-                        None => None,
-                    };
+                let sub_tap = tap.as_deref_mut();
                 self.process_chunk_with_taps(
                     &in_l[off..off + len],
                     &in_r[off..off + len],
@@ -226,8 +229,8 @@ impl SpeakerPipeline {
         in_r: &[f32],
         out_drivers: &mut [&mut [f32]],
         mvsc: f64,
-        vi_sense: Option<&[Option<(&[f32], &[f32])>]>,
-        mut tap: Option<&mut dyn FnMut(&'static str, &[&[f32]])>,
+        vi_sense: ViSenseSlice<'_>,
+        mut tap: Option<&mut StageTapFn<'_>>,
     ) {
         let n = in_l.len();
         for b in &mut self.buf_a {
@@ -241,17 +244,25 @@ impl SpeakerPipeline {
             }
         }
 
-        // NFP: Non-Finite Protection (sanitize NaN/Inf at pipeline entry)
+        // NFP: Non-Finite & Overrange Protection (sanitize NaN/Inf and bound to +24 dBFS at pipeline entry)
         {
             let (first, rest) = self.buf_a.split_at_mut(1);
             let l = &mut first[0][..n];
             for i in 0..n {
-                l[i] = if in_l[i].is_finite() { in_l[i] } else { 0.0 };
+                l[i] = if in_l[i].is_finite() {
+                    in_l[i].clamp(-16.0, 16.0)
+                } else {
+                    0.0
+                };
             }
             if !rest.is_empty() {
                 let r = &mut rest[0][..n];
                 for i in 0..n {
-                    r[i] = if in_r[i].is_finite() { in_r[i] } else { 0.0 };
+                    r[i] = if in_r[i].is_finite() {
+                        in_r[i].clamp(-16.0, 16.0)
+                    } else {
+                        0.0
+                    };
                 }
             }
             for extra in rest.iter_mut().skip(1) {
@@ -417,29 +428,19 @@ impl SpeakerPipeline {
         if self.protection_enabled {
             self.stage10_safety.process_planar(out_drivers, vi_sense);
         }
-        if let Some(cb) = tap.as_deref_mut() {
+        if let Some(cb) = tap {
             let refs: Vec<&[f32]> = out_drivers.iter().map(|v| &v[..]).collect();
             cb("10_LSM", &refs);
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn safety(&self) -> &SafetyEngine {
         &self.stage10_safety
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn safety_mut(&mut self) -> &mut SafetyEngine {
         &mut self.stage10_safety
-    }
-
-    #[allow(dead_code)]
-    pub fn telemetry(&self) -> Vec<ChannelTelemetry> {
-        self.stage10_safety.telemetry()
-    }
-
-    #[allow(dead_code)]
-    pub fn snapshot(&self, now_unix_s: u64) -> ThermalSnapshot {
-        self.stage10_safety.snapshot(now_unix_s)
     }
 }

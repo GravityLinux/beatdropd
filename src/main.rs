@@ -393,7 +393,7 @@ fn run_render(args: &[String], pos: usize) -> Result<(), String> {
     let in_len = fs::metadata(&in_path)
         .map_err(|e| format!("stat {}: {e}", in_path.display()))?
         .len() as usize;
-    if in_len % 8 != 0 {
+    if !in_len.is_multiple_of(8) {
         return Err(format!(
             "input {} size ({in_len} bytes) is not a multiple of 8 (stereo f32)",
             in_path.display()
@@ -1213,8 +1213,8 @@ mod tests {
             // Alternate 352 samples full-scale 4 kHz square wave + 352 samples silence for 10 s
             for _ in 0..(10 * 48_000 / block) {
                 for s in &mut buf {
-                    let on = (sample_idx / 352) % 2 == 0;
-                    let sq = if ((sample_idx * 4000 * 2) / 48_000) % 2 == 0 {
+                    let on = (sample_idx / 352).is_multiple_of(2);
+                    let sq = if ((sample_idx * 4000 * 2) / 48_000).is_multiple_of(2) {
                         0.98_f32
                     } else {
                         -0.98_f32
@@ -1461,8 +1461,12 @@ mod tests {
         snap.drivers[0].1.dt_coil_c = 67.5; // 50 + 67.5 = 117.5 C (< soft_limit 120 - 2 = 118)
         eng.restore_snapshot(&snap, 1000);
         let mut sq = vec![0.98_f32; 256];
-        for k in 0..256 {
-            sq[k] = if (k / 6) % 2 == 0 { 0.98 } else { -0.98 };
+        for (k, slot) in sq.iter_mut().enumerate() {
+            *slot = if (k / 6).is_multiple_of(2) {
+                0.98
+            } else {
+                -0.98
+            };
         }
         for _ in 0..40 {
             let mut blk = sq.clone();
@@ -2779,5 +2783,132 @@ mod tests {
         let resolved_partial = resolve_per_driver_hw_vfs(&partial, &targets).unwrap();
         assert_eq!(resolved_partial, vec![11.90, 5.02, 11.90, 11.90]);
         assert!(resolve_per_driver_hw_vfs(&[], &targets).is_none());
+    }
+
+    #[test]
+    fn m1_m3_l1_l2_overrange_input_morph_shelf_validation_and_nan_thermal_guards() {
+        use crate::config::{ToneBankConfig, ToneFilterType, ToneSlotConfig, VolumeMorphPoint};
+
+        // [M1]: Finite huge PCM input (1e25) must be clamped at pipeline entry so IIR states
+        // are never poisoned with NaN -> subsequent normal audio plays cleanly.
+        let cfg = sample_device_config(SenseMode::OpenLoop);
+        let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
+        let huge = vec![1e25_f32; 256];
+        let mut out = vec![vec![0.0_f32; 256]; cfg.output_channels];
+        let mut outs: Vec<&mut [f32]> = out.iter_mut().map(|v| v.as_mut_slice()).collect();
+        pipe.process_block(&huge, &huge, &mut outs, 0.75, None);
+        for ch in &out {
+            assert!(ch.iter().all(|s| s.is_finite()), "[M1] non-finite output on 1e25 input");
+        }
+        // Follow with normal 1 kHz tone; pipeline must recover cleanly without NaN lockup.
+        let tone: Vec<f32> = (0..1024)
+            .map(|i| (0.25 * (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / 48_000.0).sin()) as f32)
+            .collect();
+        let mut out2 = vec![vec![0.0_f32; 1024]; cfg.output_channels];
+        let mut outs2: Vec<&mut [f32]> = out2.iter_mut().map(|v| v.as_mut_slice()).collect();
+        pipe.process_block(&tone, &tone, &mut outs2, 0.75, None);
+        for ch in &out2 {
+            assert!(ch.iter().all(|s| s.is_finite()), "[M1] IIR state stayed poisoned");
+        }
+        let rms_out: f64 = out2[0][512..]
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum::<f64>();
+        assert!(rms_out > 1e-4, "[M1] pipeline stuck muted after 1e25 spike");
+
+        // [M3]: Morphing BandShelf crossing f0 == q at intermediate mvsc (15" MacBook Air
+        // AID21/27/38/43) must NOT truncate a trailing 2150 Hz HighPass slot.
+        let mut cfg_m3 = sample_device_config(SenseMode::OpenLoop);
+        cfg_m3.dsp.stages = vec![
+            DspStageConfig::Route(RouteConfig {
+                outputs: vec![
+                    vec![RouteTap { src: 0, gain: 1.0 }],
+                    vec![RouteTap { src: 1, gain: 1.0 }],
+                    vec![RouteTap { src: 0, gain: 1.0 }],
+                    vec![RouteTap { src: 1, gain: 1.0 }],
+                ],
+            }),
+            DspStageConfig::ToneBank(ToneBankConfig {
+                input_gain_db: 0.0,
+                output_gain_db: 0.0,
+                phase_flip_mask: 0,
+                morph_from_taper_db: false,
+                slots: vec![
+                    ToneSlotConfig {
+                        filter_type: ToneFilterType::BandShelf,
+                        freq_hz: 36.8,
+                        q: 55.17,
+                        gain_db: -6.0,
+                        order: 100.0,
+                        threshold_db: Some(120.0),
+                        channel_mask: 0x0f,
+                        morph_points: vec![
+                            VolumeMorphPoint { mvsc: 0.0, gain_db: -6.0, freq_hz: 36.8 },
+                            VolumeMorphPoint { mvsc: 1.0, gain_db: -6.0, freq_hz: 104.3 },
+                        ],
+                        attack_ms: None,
+                        release_ms: None,
+                        enable_ar: None,
+                    },
+                    ToneSlotConfig {
+                        filter_type: ToneFilterType::HighPass,
+                        freq_hz: 2150.0,
+                        q: 0.707,
+                        gain_db: 0.0,
+                        order: 4.0,
+                        threshold_db: None,
+                        channel_mask: 0x0f,
+                        morph_points: Vec::new(),
+                        attack_ms: None,
+                        release_ms: None,
+                        enable_ar: None,
+                    },
+                ],
+            }),
+        ];
+        cfg_m3.validate().unwrap();
+        let mut pipe_m3 = SpeakerPipeline::new(&cfg_m3).unwrap();
+        pipe_m3.set_protection_enabled(false);
+        let low60: Vec<f32> = (0..2048)
+            .map(|i| (0.5 * (2.0 * std::f64::consts::PI * 60.0 * (i as f64) / 48_000.0).sin()) as f32)
+            .collect();
+        // Sweep right through mvsc=0.29 where f0 crosses q=55.17 Hz
+        for step in [0.0, 0.25, 0.29, 0.35, 0.5, 1.0] {
+            let mut o = vec![vec![0.0_f32; 2048]; 4];
+            let mut os: Vec<&mut [f32]> = o.iter_mut().map(|v| v.as_mut_slice()).collect();
+            pipe_m3.process_block(&low60, &low60, &mut os, step, None);
+            let tail_pk = o[0][1024..].iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+            assert!(
+                tail_pk < 1e-3,
+                "[M3] trailing 2150 Hz HPF was truncated at mvsc={step}: 60Hz leak={tail_pk:.4}"
+            );
+        }
+
+        // [L1]: Config validation rejects unsafe sample_rate, NaN pilot_headroom, OOB masking source.
+        let mut bad_sr = sample_device_config(SenseMode::OpenLoop);
+        bad_sr.sample_rate_hz = 10;
+        assert!(bad_sr.validate().is_err(), "[L1] accepted sample_rate_hz=10");
+
+        let mut bad_ph = sample_device_config(SenseMode::OpenLoop);
+        bad_ph.safety.drivers[0].mechanical.pilot_headroom = f64::NAN;
+        assert!(bad_ph.validate().is_err(), "[L1] accepted NaN pilot_headroom");
+
+        // [L2]: ThermalModel::target_gain fails closed (0.0) on NaN power, and restore_state
+        // falls back to warm start on NaN snapshot fields.
+        let mut tm = ThermalModel::new(&cfg.safety.drivers[0], 48_000);
+        assert_eq!(tm.target_gain(f64::NAN, 0.01), 0.0, "[L2] target_gain failed open on NaN");
+        tm.restore_state(
+            crate::thermal::DriverThermalState {
+                dt_coil_c: f64::NAN,
+                dt_magnet_c: 0.0,
+                closed_loop_bias_c: 0.0,
+            },
+            10.0,
+        );
+        assert!(
+            tm.coil_temp_c().is_finite() && tm.coil_temp_c() > 55.0,
+            "[L2] restore_state did not warm-start on NaN: T={}",
+            tm.coil_temp_c()
+        );
     }
 }

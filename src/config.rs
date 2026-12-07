@@ -21,7 +21,7 @@ pub const DEFAULT_DT_ROOT: &str = "/proc/device-tree";
 /// Current supported JSON config schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Default copper resistance temperature coefficient at 20 °C (1/°C).
-#[allow(dead_code)]
+#[cfg(test)]
 pub const DEFAULT_COPPER_ALPHA_20C: f64 = 0.00393;
 
 /// Embedded allowlist entry mapping a Mac `(acoustic_id, speaker_id)` to approved JSON SHA-256s.
@@ -214,10 +214,7 @@ impl HardwareIdentity {
                 "product/audio/speaker-thiele-small",
             ],
         )? {
-            Some(bytes) => match parse_spts_blob(&bytes) {
-                Ok(recs) => recs,
-                Err(_) => Vec::new(), // Corrupt/invalid spts -> fall back conservatively to uncalibrated
-            },
+            Some(bytes) => parse_spts_blob(&bytes).unwrap_or_default(), // Corrupt/invalid spts -> fall back conservatively to uncalibrated
             None => Vec::new(),
         };
 
@@ -304,7 +301,7 @@ pub fn parse_spts_blob(bytes: &[u8]) -> Result<Vec<SptsRecord>, ConfigError> {
         });
     }
     let body_len = bytes.len() - HEADER_LEN - TRAILER_LEN;
-    if body_len % RECORD_LEN != 0 {
+    if !body_len.is_multiple_of(RECORD_LEN) {
         return Err(ConfigError::InvalidDeviceTree {
             prop: "speaker-thiele-small".to_string(),
             detail: format!("body length {body_len} is not a multiple of {RECORD_LEN}"),
@@ -647,7 +644,7 @@ pub struct SafetyConfig {
     pub drivers: Vec<DriverSafetySpec>,
 }
 
-// --- Tonal DSP pipeline config types (populated as Phase 2/3 stages come online) ---
+// --- Tonal DSP pipeline config types ---
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1300,8 +1297,41 @@ impl DriverSafetySpec {
                 ));
             }
         }
+        check_finite_nonneg(f("mechanical.pilot_headroom"), self.mechanical.pilot_headroom)?;
+        check_finite_nonneg(
+            f("mechanical.max_velocity_attenuation_db"),
+            self.mechanical.max_velocity_attenuation_db,
+        )?;
+        for (k, &hz) in self.mechanical.velocity_band_hz.iter().enumerate() {
+            check_finite_pos(format!("{}.mechanical.velocity_band_hz[{k}]", self.name), hz)?;
+        }
+        if self.mechanical.velocity_band_hz[0] >= self.mechanical.velocity_band_hz[1] {
+            return Err(invalid_param(
+                f("mechanical.velocity_band_hz"),
+                "low edge must be < high edge",
+            ));
+        }
+        check_finite_pos(
+            f("mechanical.displacement_band_hz"),
+            self.mechanical.displacement_band_hz,
+        )?;
+        if let Some(bc) = self.mechanical.band_centers_hz
+            && (!bc.iter().all(|v| v.is_finite() && *v > 0.0)
+                || !bc.windows(2).all(|w| w[0] < w[1]))
+        {
+            return Err(invalid_param(
+                f("mechanical.band_centers_hz"),
+                "must be strictly increasing positive finite frequencies",
+            ));
+        }
         check_finite_pos(f("amp.volts_full_scale"), self.amp.volts_full_scale)?;
         check_finite_pos(f("amp.r_min_ohms"), self.amp.r_min_ohms)?;
+        if let Some(v) = self.amp.vi_v_full_scale {
+            check_finite_pos(f("amp.vi_v_full_scale"), v)?;
+        }
+        if let Some(i) = self.amp.vi_i_full_scale {
+            check_finite_pos(f("amp.vi_i_full_scale"), i)?;
+        }
 
         check_finite_range(f("thermal.ambient_c"), self.thermal.ambient_c, 0.0, 85.0)?;
         check_finite(f("thermal.soft_limit_c"), self.thermal.soft_limit_c)?;
@@ -1335,20 +1365,27 @@ impl DriverSafetySpec {
                 "r_min_ohms <= r_max_ohms and t_min_c <= t_max_c required",
             ));
         }
+        if 1.0 + self.thermal.alpha_20c * (cb.t_min_c - 20.0) <= 0.1
+            || 1.0 + self.thermal.alpha_20c * (cb.default_t_ref_c - 20.0) <= 0.1
+        {
+            return Err(invalid_param(
+                f("calibration_bounds.t_min_c"),
+                "alpha_20c temperature scaling must remain strictly positive",
+            ));
+        }
         Ok(())
     }
 
     /// Returns validated `(r_ref_ohms, t_ref_c, calibrated)` for this driver.
     pub fn effective_calibration(&self) -> (f64, f64, bool) {
         let b = &self.calibration_bounds;
-        if let Some(cal) = self.unit_calibration {
-            if cal.r_ref_ohms.is_finite()
-                && cal.t_ref_c.is_finite()
-                && (b.r_min_ohms..=b.r_max_ohms).contains(&cal.r_ref_ohms)
-                && (b.t_min_c..=b.t_max_c).contains(&cal.t_ref_c)
-            {
-                return (cal.r_ref_ohms, cal.t_ref_c, true);
-            }
+        if let Some(cal) = self.unit_calibration
+            && cal.r_ref_ohms.is_finite()
+            && cal.t_ref_c.is_finite()
+            && (b.r_min_ohms..=b.r_max_ohms).contains(&cal.r_ref_ohms)
+            && (b.t_min_c..=b.t_max_c).contains(&cal.t_ref_c)
+        {
+            return (cal.r_ref_ohms, cal.t_ref_c, true);
         }
         (b.default_r_ref_ohms, b.default_t_ref_c, false)
     }
@@ -1472,8 +1509,11 @@ impl DeviceConfig {
         if self.schema_version != CONFIG_SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedSchema(self.schema_version));
         }
-        if self.sample_rate_hz == 0 {
-            return Err(invalid_param("sample_rate_hz", "must be > 0"));
+        if !(8_000..=384_000).contains(&self.sample_rate_hz) {
+            return Err(invalid_param(
+                "sample_rate_hz",
+                format!("must be in 8000..=384000, got {}", self.sample_rate_hz),
+            ));
         }
         check_usize_range("input_channels", self.input_channels, 1, 32)?;
         check_usize_range("output_channels", self.output_channels, 1, 32)?;
@@ -1501,6 +1541,14 @@ impl DeviceConfig {
                 check_finite_pos(format!("safety.power_rail[{k}].time_scales_s"), pr.time_scales_s[k])?;
                 check_finite_pos(format!("safety.power_rail[{k}].hard_limits_w"), pr.hard_limits_w[k])?;
             }
+            check_finite_pos(
+                "safety.power_rail.low_rail_power_ratio",
+                pr.low_rail_power_ratio,
+            )?;
+            check_finite_nonneg(
+                "safety.power_rail.low_rail_idle_power_w",
+                pr.low_rail_idle_power_w,
+            )?;
         }
         if self.dsp.stages.is_empty() {
             return Err(invalid_param(
@@ -1561,8 +1609,25 @@ impl DeviceConfig {
                 DspStageConfig::Gain(g) => {
                     check_finite(format!("dsp.stages[{idx}].gain_db"), g.gain_db)?;
                 }
+                DspStageConfig::MbComp(mc) => {
+                    let nyq = 0.49 * (self.sample_rate_hz as f64);
+                    for (ci, &hz) in mc.crossover_hz.iter().enumerate() {
+                        check_finite_range(
+                            format!("dsp.stages[{idx}].crossover_hz[{ci}]"),
+                            hz,
+                            1.0,
+                            nyq,
+                        )?;
+                    }
+                }
                 DspStageConfig::LsmResonators { configs } => {
                     for (r_idx, rc) in configs.iter().enumerate() {
+                        if !rc.b.iter().all(|v| v.is_finite()) {
+                            return Err(invalid_param(
+                                format!("dsp.stages[{idx}].configs[{r_idx}].b"),
+                                "numerator coefficients must be finite",
+                            ));
+                        }
                         validate_biquad_poles(
                             &format!("dsp.stages[{idx}].configs[{r_idx}].a"),
                             rc.a,
@@ -1601,6 +1666,17 @@ impl DeviceConfig {
                 ));
             }
             d.validate()?;
+            if let Some(mask) = &d.mechanical.velocity_masking
+                && mask.source_channel >= self.output_channels
+            {
+                return Err(invalid_param(
+                    format!("{}.mechanical.velocity_masking.source_channel", d.name),
+                    format!(
+                        "source_channel {} out of range (output_channels={})",
+                        mask.source_channel, self.output_channels
+                    ),
+                ));
+            }
             if d.role() == DriverRole::Tweeter && !hpf200.get(idx).copied().unwrap_or(false) {
                 return Err(invalid_param(
                     format!("{}.dsp.hpf", d.name),
@@ -1623,13 +1699,13 @@ impl DeviceConfig {
         let by_name: HashMap<&str, &SptsRecord> =
             records.iter().map(|r| (r.name.as_str(), r)).collect();
         for d in &mut self.safety.drivers {
-            if let Some(key) = d.spts_key.as_deref() {
-                if let Some(rec) = by_name.get(key) {
-                    d.unit_calibration = Some(UnitCalibration {
-                        r_ref_ohms: rec.r_ref_ohms,
-                        t_ref_c: rec.t_ref_c,
-                    });
-                }
+            if let Some(key) = d.spts_key.as_deref()
+                && let Some(rec) = by_name.get(key)
+            {
+                d.unit_calibration = Some(UnitCalibration {
+                    r_ref_ohms: rec.r_ref_ohms,
+                    t_ref_c: rec.t_ref_c,
+                });
             }
         }
     }

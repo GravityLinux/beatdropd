@@ -89,15 +89,45 @@ pub struct ThermalSnapshot {
     pub drivers: Vec<(String, DriverThermalState)>,
 }
 
+impl ThermalSnapshot {
+    /// Atomically persist thermal state with parent directory creation and `fsync()`
+    /// on both the temporary file and its parent directory (C12).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn save_atomic(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::fs::{self, File};
+        use std::io::Write;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
 /// Live telemetry reported by a driver's thermal estimator.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub struct ThermalTelemetry {
+    #[cfg(test)]
     pub temp_coil_c: f64,
+    #[cfg(test)]
     pub temp_magnet_c: f64,
-    pub last_power_w: f64,
     pub last_measured_r_ohms: Option<f64>,
-    pub last_measured_temp_c: Option<f64>,
     pub vi_fallback_active: bool,
 }
 
@@ -117,9 +147,8 @@ pub struct ThermalModel {
     alpha_at_tref: f64,
     parasitic_r: f64,
     calibrated: bool,
-    #[allow(dead_code)]
     volts_full_scale: f64,
-    #[allow(dead_code)]
+    #[cfg(test)]
     r_min_ohms: f64,
     r_ref_ohms: f64,
     t_ref_c: f64,
@@ -132,9 +161,7 @@ pub struct ThermalModel {
     dt_coil_open_c: f64,
     /// Pure open-loop magnet rise floor (prevents scaled/drifted V/I from undercounting magnet heat).
     dt_magnet_open_c: f64,
-    last_power_w: f64,
     last_measured_r: Option<f64>,
-    last_measured_temp: Option<f64>,
     vi_fallback_active: bool,
     cmd_v_hist: [f64; 6],
     cmd_v_hist_idx: usize,
@@ -165,6 +192,7 @@ impl ThermalModel {
             parasitic_r: spec.thermal.parasitic_r_ohms,
             calibrated,
             volts_full_scale: spec.amp.volts_full_scale,
+            #[cfg(test)]
             r_min_ohms: spec.amp.r_min_ohms,
             r_ref_ohms,
             t_ref_c,
@@ -175,9 +203,7 @@ impl ThermalModel {
             state: DriverThermalState::default(),
             dt_coil_open_c: 0.0,
             dt_magnet_open_c: 0.0,
-            last_power_w: 0.0,
             last_measured_r: None,
-            last_measured_temp: None,
             vi_fallback_active: false,
             cmd_v_hist: [0.0; 6],
             cmd_v_hist_idx: 0,
@@ -205,8 +231,15 @@ impl ThermalModel {
 
     /// Restore persisted state, decaying temperatures analytically by elapsed time.
     /// If `elapsed_s <= 0` (or clock jumped backwards), preserves temperatures conservatively.
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn restore_state(&mut self, saved: DriverThermalState, elapsed_s: f64) {
+        if !saved.dt_coil_c.is_finite()
+            || !saved.dt_magnet_c.is_finite()
+            || !saved.closed_loop_bias_c.is_finite()
+        {
+            self.assume_warm_start();
+            return;
+        }
         let dt = if elapsed_s.is_finite() && elapsed_s > 0.0 {
             elapsed_s
         } else {
@@ -223,7 +256,7 @@ impl ThermalModel {
 
     /// Assume a conservatively warm speaker state after an unclean reboot, missing/corrupt
     /// state file, or untrusted wall-clock jump (C12).
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn assume_warm_start(&mut self) {
         let (warm_coil, warm_mag) = self.warm_start_rises();
         self.state.dt_coil_c = warm_coil;
@@ -329,7 +362,6 @@ impl ThermalModel {
         };
         let mut p_eff = p_open;
         self.last_measured_r = None;
-        self.last_measured_temp = None;
         self.vi_fallback_active = false;
 
         if self.sense_mode == SenseMode::ClosedLoop {
@@ -380,14 +412,15 @@ impl ThermalModel {
                         };
 
                         let v_rms = (sum_vv / n).sqrt();
-                        if let Some(v_cmd) = cmd_v_rms_v {
-                            if v_cmd.is_finite() && v_cmd >= 0.0 {
-                                self.cmd_v_hist[self.cmd_v_hist_idx] = v_cmd;
-                                self.cmd_v_hist_idx =
-                                    (self.cmd_v_hist_idx + 1) % self.cmd_v_hist.len();
-                                if self.cmd_v_hist_len < self.cmd_v_hist.len() {
-                                    self.cmd_v_hist_len += 1;
-                                }
+                        if let Some(v_cmd) = cmd_v_rms_v
+                            && v_cmd.is_finite()
+                            && v_cmd >= 0.0
+                        {
+                            self.cmd_v_hist[self.cmd_v_hist_idx] = v_cmd;
+                            self.cmd_v_hist_idx =
+                                (self.cmd_v_hist_idx + 1) % self.cmd_v_hist.len();
+                            if self.cmd_v_hist_len < self.cmd_v_hist.len() {
+                                self.cmd_v_hist_len += 1;
                             }
                         }
                         // Sanity-check sensed voltage against the recent DMA pipeline window
@@ -441,7 +474,6 @@ impl ThermalModel {
                                 + (r_eff / self.r_ref_ohms - 1.0) / self.alpha_at_tref;
                             if t_meas.is_finite() && (-20.0..=250.0).contains(&t_meas) {
                                 self.last_measured_r = Some(r_eff);
-                                self.last_measured_temp = Some(t_meas);
                                 let err = t_meas - self.coil_temp_c();
                                 let tau_fast = if err > 0.0 { 0.20 } else { 0.80 };
                                 let alpha_fast = 1.0 - (-dt_s / tau_fast).exp();
@@ -518,7 +550,6 @@ impl ThermalModel {
             (a_coil * self.state.dt_coil_c + (1.0 - a_coil) * self.r_coil * p_eff).max(coil_floor);
         self.state.dt_magnet_c =
             (a_mag * self.state.dt_magnet_c + (1.0 - a_mag) * self.r_magnet * p_eff).max(mag_floor);
-        self.last_power_w = p_eff;
     }
 
     /// Convenience wrapper for tests calling with raw PCM directly.
@@ -540,8 +571,11 @@ impl ThermalModel {
     /// on sustained woofer/tweeter torture), and strictly prevents end-of-block overshoot
     /// past `hard_limit_c` even under instantaneous full-scale tweeter surges.
     pub fn target_gain(&self, proposed_input_power_w: f64, dt_s: f64) -> f64 {
+        if !proposed_input_power_w.is_finite() || !dt_s.is_finite() {
+            return 0.0;
+        }
         let t_now = self.coil_temp_c();
-        if t_now >= self.hard_limit_c {
+        if !t_now.is_finite() || t_now >= self.hard_limit_c {
             return 0.0;
         }
         let dt = dt_s.max(1e-4);
@@ -589,11 +623,11 @@ impl ThermalModel {
 
     pub fn telemetry(&self) -> ThermalTelemetry {
         ThermalTelemetry {
+            #[cfg(test)]
             temp_coil_c: self.coil_temp_c(),
+            #[cfg(test)]
             temp_magnet_c: self.magnet_temp_c(),
-            last_power_w: self.last_power_w,
             last_measured_r_ohms: self.last_measured_r,
-            last_measured_temp_c: self.last_measured_temp,
             vi_fallback_active: self.vi_fallback_active,
         }
     }

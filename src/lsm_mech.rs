@@ -294,7 +294,7 @@ impl MaskingDetector {
     ) {
         const HYST_DB: f32 = 12.0;
         const EPS_MED_P: f32 = 1.25e-21; // 5e-31 / 4e-10 -> -203.0 dB silence floor
-        const GAIN_OFF_DB: f32 = 10.030_899_87; // 1.0 + 10*log10(8) = 11.0 - 10*log10(1.25)
+        const GAIN_OFF_DB: f32 = 10.030_9; // 1.0 + 10*log10(8) = 11.0 - 10*log10(1.25)
         const MASK_FLOOR: f32 = -203.0;
 
         let n = src.len();
@@ -402,7 +402,7 @@ impl MaskingDetector {
             }
         }
         if !got_signal {
-            self.mask_r_smooth = 0.1_f32 * self.mask_r_smooth;
+            self.mask_r_smooth *= 0.1_f32;
             let r_cl = self.mask_r_smooth.clamp(1.0, 5.0);
             v_inst = 10.0_f32 * log10f(EPS_MED_P) + GAIN_OFF_DB - 4.0_f32 * r_cl;
         }
@@ -534,6 +534,11 @@ pub(crate) fn build_band_kernels(
     h_band
 }
 
+type FbDftKernels = (
+    Box<[[f32; MASK_DFT_HALF]; N_BANDS - 1]>,
+    Box<[[f32; MASK_DFT_HALF]; N_BANDS - 1]>,
+);
+
 /// Precompute 640-pt real DFT (`DftZrop640`) frequency-domain filterbank kernels for bands `0..3`
 /// centered at `c_h = 416` (`h640[256..415] = h320[160..319]`, `h640[416..575] = h320[0..159]`)
 /// and scaled by `1.0 / (4.0 * 640.0)` via `vsmul`.
@@ -541,10 +546,7 @@ fn build_band_dft640_kernels(
     band_centers_hz: [f64; N_BANDS],
     fs: f64,
     dft_fb_fwd: &DftZrop640,
-) -> (
-    Box<[[f32; MASK_DFT_HALF]; N_BANDS - 1]>,
-    Box<[[f32; MASK_DFT_HALF]; N_BANDS - 1]>,
-) {
+) -> FbDftKernels {
     let w = build_band_weights(band_centers_hz, fs);
     let mut h_band_re = Box::new([[0.0f32; MASK_DFT_HALF]; N_BANDS - 1]);
     let mut h_band_im = Box::new([[0.0f32; MASK_DFT_HALF]; N_BANDS - 1]);
@@ -568,10 +570,8 @@ fn build_band_dft640_kernels(
         }
 
         h640.fill(0.0);
-        for m in 0..FB_HALF {
-            h640[256 + m] = h320[FB_HALF + m];
-            h640[416 + m] = h320[m];
-        }
+        h640[256..256 + FB_HALF].copy_from_slice(&h320[FB_HALF..FB_HALF * 2]);
+        h640[416..416 + FB_HALF].copy_from_slice(&h320[..FB_HALF]);
 
         ctoz(&h640, &mut h_re, &mut h_im);
         dft_fb_fwd.execute(&h_re, &h_im, &mut out_re, &mut out_im);
@@ -647,15 +647,20 @@ fn waterfill_solve(c_in: &[f64; N_BANDS], target_l: f64) -> [f64; N_BANDS] {
 
 /// Iterative worst-peak water-filling over lookahead window `[i0..i1)` with per-sample limit
 /// profile `lim_win[i]` and ZIR offset `zir[i]`.
+#[allow(clippy::too_many_arguments)]
 fn solve_mech_window(
     zir: &[f64; UWIN_MAX],
     win: &[[f32; UWIN_MAX]; N_BANDS],
     lim_win: &[f64; UWIN_MAX],
+    phys_lim_win: &[f64; UWIN_MAX],
     i0: usize,
     i1: usize,
     trig_th: f64,
     g: &mut [f64; N_BANDS],
 ) {
+    // 1. Primary soft-knee pass matching macOS LSM amplitude-peak selection.
+    //    Guard against lim_win[worst_i] == 0.0 (silence-to-burst pre-ringing on small chunks)
+    //    by falling back to the true physical limit phys_lim_win[worst_i].
     for iter in 0..WF_MAX_ITERS {
         let mut worst_val = 0.0f64;
         let mut worst_i = i0;
@@ -673,7 +678,11 @@ fn solve_mech_window(
         if worst_val == 0.0 {
             break;
         }
-        let lim_i = lim_win[worst_i];
+        let lim_i = if lim_win[worst_i] > 1e-12 {
+            lim_win[worst_i]
+        } else {
+            phys_lim_win[worst_i].max(1e-12)
+        };
         let worst_ratio = worst_val / lim_i;
         let stop_th = if iter == 0 { trig_th } else { 0.999_999 };
         if worst_ratio <= stop_th {
@@ -690,6 +699,51 @@ fn solve_mech_window(
             *cb_slot = sgn * gb * (wb[worst_i] as f64);
         }
         let l_bands = (lim_i - sgn * zir[worst_i]).max(0.0);
+        let gd = waterfill_solve(&cb, l_bands);
+
+        let mut changed = false;
+        for (gb, &d) in g.iter_mut().zip(gd.iter()) {
+            let ng = *gb * d;
+            if ng < *gb - 1e-8 {
+                changed = true;
+            }
+            *gb = ng;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 2. Hard physical ratio backstop: across a falling masking limit ramp, a smaller
+    //    amplitude on the unmasked side can violate |s[i]| / phys_lim[i] > 1 even when
+    //    the max-|s| sample on the masked side is safe. Enforce <= 1.0x everywhere.
+    for _ in 0..WF_MAX_ITERS {
+        let mut worst_ratio = 0.0f64;
+        let mut worst_i = i0;
+        for i in i0..i1 {
+            let mut s = zir[i];
+            for (gb, wb) in g.iter().zip(win.iter()) {
+                s += gb * (wb[i] as f64);
+            }
+            let r = s.abs() / phys_lim_win[i].max(1e-12);
+            if r > worst_ratio {
+                worst_ratio = r;
+                worst_i = i;
+            }
+        }
+        if worst_ratio <= 1.02 {
+            break;
+        }
+        let mut s = zir[worst_i];
+        for (gb, wb) in g.iter().zip(win.iter()) {
+            s += gb * (wb[worst_i] as f64);
+        }
+        let sgn = if s >= 0.0 { 1.0 } else { -1.0 };
+        let mut cb = [0.0f64; N_BANDS];
+        for ((cb_slot, &gb), wb) in cb.iter_mut().zip(g.iter()).zip(win.iter()) {
+            *cb_slot = sgn * gb * (wb[worst_i] as f64);
+        }
+        let l_bands = (phys_lim_win[worst_i] - sgn * zir[worst_i]).max(0.0);
         let gd = waterfill_solve(&cb, l_bands);
 
         let mut changed = false;
@@ -766,10 +820,12 @@ fn run_mech_cascade(
     x_zir: &[f64; UWIN_MAX],
     x_win: &[[f32; UWIN_MAX]; N_BANDS],
     x_lim_win: &[f64; UWIN_MAX],
+    x_phys_win: &[f64; UWIN_MAX],
     x_th: f64,
     v_zir: &[f64; UWIN_MAX],
     v_win: &[[f32; UWIN_MAX]; N_BANDS],
     v_lim_win: &[f64; UWIN_MAX],
+    v_phys_win: &[f64; UWIN_MAX],
     v_start: usize,
     v_th: f64,
     g_vel_min: f64,
@@ -779,11 +835,20 @@ fn run_mech_cascade(
     g: &mut [f64; N_BANDS],
 ) {
     if trig_dsp {
-        solve_mech_window(x_zir, x_win, x_lim_win, 0, n_uwin, x_th, g);
+        solve_mech_window(x_zir, x_win, x_lim_win, x_phys_win, 0, n_uwin, x_th, g);
     }
     if trig_vel {
         let mut gv_tmp = *g;
-        solve_mech_window(v_zir, v_win, v_lim_win, v_start, n_uwin, v_th, &mut gv_tmp);
+        solve_mech_window(
+            v_zir,
+            v_win,
+            v_lim_win,
+            v_phys_win,
+            v_start,
+            n_uwin,
+            v_th,
+            &mut gv_tmp,
+        );
         for b in 0..N_BANDS {
             if (b == 0 && vel_ignore_low) || (b == N_BANDS - 1 && vel_ignore_high) {
                 // Keep Displacement cut on velocity-ignored band
@@ -846,6 +911,7 @@ impl FbDftScratch {
 /// Band 4 subtraction (`(((u_del - u0) - u1) - u2) - u3`).
 /// When `shift_96_pre_bypass` is true (`fb_idle_cnt == 2` idle wakeup backfill), samples
 /// prior to `bypass_buf` (`p < 640 - 352 = 288`) read `-96` samples earlier.
+#[allow(clippy::too_many_arguments)]
 fn fb_dft640_block(
     dft_fb_fwd: &DftZrop640,
     dft_fb_inv: &DftZrop640,
@@ -966,6 +1032,7 @@ struct LsmMechChannel {
     // Previous chunk's soft velocity/displacement limits and 192-sample delayed limit profiles
     v_lim_prev: f64,
     v_lim_delay: [f64; POST_DELAY],
+    v_phys_delay: [f64; POST_DELAY],
     x_lim_prev: f64,
     x_lim_delay: [f64; POST_DELAY],
 
@@ -1069,6 +1136,7 @@ impl LsmMechChannel {
             masker,
             v_lim_prev: 0.0,
             v_lim_delay: [init_v_lim; POST_DELAY],
+            v_phys_delay: [init_v_lim; POST_DELAY],
             x_lim_prev: 0.0,
             x_lim_delay: [eff_disp; POST_DELAY],
             g_cur: [1.0; N_BANDS],
@@ -1120,10 +1188,12 @@ impl LsmMechChannel {
         let bx0 = (g0 / a0) * vfs;
 
         self.rdc_ohms = r_dc;
-        self.hv_bq = Biquad3Tier::new(bv0, 0.0, -bv0, a1, a2);
-        self.hv_out_bq = self.hv_bq.clone();
-        self.hx_bq = Biquad3Tier::new(bx0, 2.0_f32 * bx0, bx0, a1, a2);
-        self.hx_out_bq = self.hx_bq.clone();
+        self.hv_bq.set_coeffs_keep_state(bv0, 0.0, -bv0, a1, a2);
+        self.hv_out_bq.set_coeffs_keep_state(bv0, 0.0, -bv0, a1, a2);
+        self.hx_bq
+            .set_coeffs_keep_state(bx0, 2.0_f32 * bx0, bx0, a1, a2);
+        self.hx_out_bq
+            .set_coeffs_keep_state(bx0, 2.0_f32 * bx0, bx0, a1, a2);
     }
 
     fn update_closed_loop_rdc(&mut self, r_live_ohms: f64) {
@@ -1155,7 +1225,9 @@ struct LsmScratch {
     v_zir: [f64; UWIN_MAX],
     x_zir: [f64; UWIN_MAX],
     v_lim_win: [f64; UWIN_MAX],
+    v_phys_win: [f64; UWIN_MAX],
     x_lim_win: [f64; UWIN_MAX],
+    x_phys_win: [f64; UWIN_MAX],
     fb: FbDftScratch,
     mask: MaskScratch,
 }
@@ -1225,7 +1297,9 @@ impl LsmMechEngine {
                 v_zir: [0.0f64; UWIN_MAX],
                 x_zir: [0.0f64; UWIN_MAX],
                 v_lim_win: [0.0f64; UWIN_MAX],
+                v_phys_win: [0.0f64; UWIN_MAX],
                 x_lim_win: [0.0f64; UWIN_MAX],
+                x_phys_win: [0.0f64; UWIN_MAX],
                 fb: FbDftScratch::new(),
                 mask: MaskScratch::new(),
             }),
@@ -1265,7 +1339,9 @@ impl LsmMechEngine {
         if !vfs.is_finite() || vfs <= 0.0 {
             return;
         }
-        if let Some(ch) = self.channels.get_mut(ch_idx) {
+        if let Some(ch) = self.channels.get_mut(ch_idx)
+            && (ch.volts_full_scale - vfs).abs() > 1e-6
+        {
             ch.volts_full_scale = vfs;
             let r_dc = ch.rdc_ohms;
             ch.recompute_ts_biquads(r_dc);
@@ -1421,6 +1497,8 @@ impl LsmMechEngine {
 
             // Per-sample soft-knee velocity limit profile + 192-sample delay + falling linear ramp
             scratch.v_lim_win[..POST_DELAY].copy_from_slice(&cs.v_lim_delay);
+            scratch.v_phys_win[..POST_DELAY].copy_from_slice(&cs.v_phys_delay);
+            scratch.v_phys_win[POST_DELAY..n_uwin].fill(v_lim_raw);
             let v_lim_next_prev = if cs.control_velocity {
                 let x_pk = max_v_full / v_lim_raw.max(1e-12);
                 let v_lim_soft = if x_pk > 0.95 {
@@ -1445,6 +1523,7 @@ impl LsmMechEngine {
 
             // Per-sample soft-knee displacement limit profile + 192-sample delay + falling linear ramp
             scratch.x_lim_win[..POST_DELAY].copy_from_slice(&cs.x_lim_delay);
+            scratch.x_phys_win[..n_uwin].fill(eff_disp);
             let x_lim_next_prev = if cs.control_displacement {
                 let x_pk = max_x_full / eff_disp.max(1e-12);
                 let x_lim_soft = if x_pk > 0.99 {
@@ -1625,10 +1704,12 @@ impl LsmMechEngine {
                     &scratch.x_zir,
                     &scratch.x_win,
                     &scratch.x_lim_win,
+                    &scratch.x_phys_win,
                     x_th,
                     &scratch.v_zir,
                     &scratch.v_win,
                     &scratch.v_lim_win,
+                    &scratch.v_phys_win,
                     v_start,
                     v_th,
                     g_vel_min,
@@ -1665,10 +1746,12 @@ impl LsmMechEngine {
                         &scratch.x_zir,
                         &scratch.x_win,
                         &scratch.x_lim_win,
+                        &scratch.x_phys_win,
                         x_th,
                         &scratch.v_zir,
                         &scratch.v_win,
                         &scratch.v_lim_win,
+                        &scratch.v_phys_win,
                         v_start,
                         v_th,
                         g_vel_min,
@@ -1697,10 +1780,12 @@ impl LsmMechEngine {
                 }
             }
 
-            // Advance per-sample soft-knee v_lim / x_lim delay lines
+            // Advance per-sample soft-knee and physical v_lim / x_lim delay lines
             cs.v_lim_prev = v_lim_next_prev;
             cs.v_lim_delay
                 .copy_from_slice(&scratch.v_lim_win[n..n + POST_DELAY]);
+            cs.v_phys_delay
+                .copy_from_slice(&scratch.v_phys_win[n..n + POST_DELAY]);
             cs.x_lim_prev = x_lim_next_prev;
             cs.x_lim_delay
                 .copy_from_slice(&scratch.x_lim_win[n..n + POST_DELAY]);
@@ -1818,9 +1903,25 @@ impl LsmMechEngine {
                         cs.g_cur[b] = 1.0;
                     }
                     if g_tgt[b] < cs.g_cur[b] - 1e-9 {
-                        cs.g_ramp_start[b] = cs.g_cur[b];
-                        cs.g_ramp_target[b] = (0.99_f32 * (g_tgt[b] as f32)) as f64;
-                        cs.ramp_pos[b] = 0;
+                        let new_target = (0.99_f32 * (g_tgt[b] as f32)) as f64;
+                        let rp = cs.ramp_pos[b];
+                        if rp > 0 && (rp as usize) < ATTACK_LEN {
+                            // Continue an in-flight attack ramp on sub-blocks < ATTACK_LEN
+                            // so small/odd period sizes never starve convergence.
+                            if new_target < cs.g_ramp_target[b] - 1e-9 {
+                                let c_prev = ramp_down_f32[(rp - 1) as usize] as f64;
+                                cs.g_ramp_target[b] = new_target;
+                                cs.g_ramp_start[b] = if c_prev > 1e-6 {
+                                    new_target + (cs.g_cur[b] - new_target) / c_prev
+                                } else {
+                                    cs.g_cur[b]
+                                };
+                            }
+                        } else {
+                            cs.g_ramp_start[b] = cs.g_cur[b];
+                            cs.g_ramp_target[b] = new_target;
+                            cs.ramp_pos[b] = 0;
+                        }
                         attacking[b] = true;
                     } else {
                         cs.ramp_pos[b] = -1;
@@ -1892,9 +1993,9 @@ impl LsmMechEngine {
                     out_slice[i] = y_safe + 0.0_f32;
                 }
 
-                for b in 0..N_BANDS {
-                    if !attacking[b] {
-                        cs.g_cur[b] = (cs.g_cur[b] as f32) as f64;
+                for (g_cur, &is_att) in cs.g_cur.iter_mut().zip(attacking.iter()) {
+                    if !is_att {
+                        *g_cur = (*g_cur as f32) as f64;
                     }
                 }
                 if !still_active && !any_cut {
@@ -2423,9 +2524,9 @@ mod tests {
         for i in 0..CHUNK_MAX {
             let newest = start_ring.wrapping_add(i) & RING_MASK;
             let mut sum = 0.0f32;
-            for b in 0..N_BANDS {
-                let fir_val = fir_ring_dot(&u_ring, newest, &h_fir[b]);
-                let dft_val = fb.tmp_band[b][i];
+            for (fir_b, dft_b) in h_fir.iter().zip(fb.tmp_band.iter()) {
+                let fir_val = fir_ring_dot(&u_ring, newest, fir_b);
+                let dft_val = dft_b[i];
                 max_err = max_err.max((fir_val - dft_val).abs());
                 sum += dft_val;
             }
@@ -2490,6 +2591,115 @@ mod tests {
         assert!(
             rms < 0.35,
             "combined Disp+Vel+Peak cascade must attenuate strongly (got rms={rms:.4})"
+        );
+    }
+
+    #[test]
+    fn h1_h2_h3_ts_state_retention_small_block_attack_and_falling_limit_guard() {
+        // [H1]: Periodic identical set_volts_full_scale (500 ms verify_amp_gain) must be
+        // bit-exact (no TS biquad state wipe), and closed-loop R_dc updates must preserve state.
+        let cfg = SafetyConfig {
+            lookahead_samples: LSM_TOTAL_DELAY,
+            fast_attack_ms: 0.5,
+            fast_release_ms: 200.0,
+            thermal_release_ms: 500.0,
+            power_rail: None,
+            drivers: vec![aid37_woofer(false, Vec::new())],
+        };
+        let mut eng_ref = LsmMechEngine::new(&cfg, 48_000);
+        let mut eng_vfs = LsmMechEngine::new(&cfg, 48_000);
+        let vfs0 = cfg.drivers[0].amp.volts_full_scale;
+
+        let n = 4096usize;
+        let mut sig_ref: Vec<f32> = (0..n)
+            .map(|i| (0.65 * (2.0 * PI * 520.0 * (i as f64) / 48_000.0).sin()) as f32)
+            .collect();
+        let mut sig_vfs = sig_ref.clone();
+        let g_slow = [[1.0_f64; 256]; 1];
+        let mut telem = [LsmChannelTelemetry::default(); 1];
+
+        for off in (0..n).step_by(160) {
+            let len = (n - off).min(160);
+            if off == 1600 || off == 3200 {
+                eng_vfs.set_volts_full_scale(0, vfs0);
+            }
+            let mut s1 = [sig_ref.as_mut_slice()];
+            eng_ref.process_subblock(&mut s1, off, len, &g_slow, &[1.0], &mut telem);
+            let mut s2 = [sig_vfs.as_mut_slice()];
+            eng_vfs.process_subblock(&mut s2, off, len, &g_slow, &[1.0], &mut telem);
+        }
+        assert_eq!(
+            sig_ref, sig_vfs,
+            "[H1] no-op set_volts_full_scale wiped TS filter state"
+        );
+
+        // Live closed-loop R_dc shift preserves non-zero TS state (no sudden zero-glitch).
+        eng_vfs.update_closed_loop_rdc(0, 4.5);
+        let mut tail = vec![0.0_f32; 160];
+        let mut st = [tail.as_mut_slice()];
+        eng_vfs.process_subblock(&mut st, 0, 160, &g_slow, &[1.0], &mut telem);
+        assert!(
+            tail.iter().all(|s| s.is_finite()),
+            "[H1] non-finite output after closed-loop R_dc update"
+        );
+
+        // [H2]: Small sub-blocks (n = 32, 64 < ATTACK_LEN = 160) must STILL converge the attack
+        // ramp instead of restarting ramp_pos = 0 every chunk.
+        let mut cfg_h2 = cfg.clone();
+        cfg_h2.drivers[0].mechanical.max_velocity_attenuation_db = 24.0;
+        for blk in [32usize, 64usize] {
+            let mut eng_small = LsmMechEngine::new(&cfg_h2, 48_000);
+            let mut buf: Vec<f32> = (0..6400)
+                .map(|i| (0.25 * (2.0 * PI * 521.0 * (i as f64) / 48_000.0).sin()) as f32)
+                .collect();
+            for off in (0..buf.len()).step_by(blk) {
+                let len = (buf.len() - off).min(blk);
+                let mut sl = [buf.as_mut_slice()];
+                eng_small.process_subblock(&mut sl, off, len, &g_slow, &[1.0], &mut telem);
+            }
+            let mut ts = crate::excursion::ExcursionModel::new(&cfg_h2.drivers[0], 48_000);
+            let mut max_v_ratio = 0.0_f64;
+            for (i, &s) in buf.iter().enumerate() {
+                let (_, vr) = ts.step_normalized_kinematics(s);
+                if i >= 1600 {
+                    max_v_ratio = max_v_ratio.max(vr);
+                }
+            }
+            assert!(
+                max_v_ratio <= 1.08,
+                "[H2] small sub-block n={blk} starved attack ramp: max_v_ratio={max_v_ratio:.3}"
+            );
+        }
+
+        // [H3]: solve_mech_window must catch an unmasked 3.33x ratio violation behind a larger
+        // safe masked sample, AND must not zero-crush when lim_win[i] == 0.0.
+        let zir = [0.0_f64; UWIN_MAX];
+        let mut win = [[0.0_f32; UWIN_MAX]; N_BANDS];
+        let mut lim_win = [0.20_f64; UWIN_MAX];
+        let mut phys_lim_win = [0.20_f64; UWIN_MAX];
+        win[2][10] = 0.18; // masked side: 0.18 < 0.20 (safe)
+        win[2][20] = 0.15; // unmasked side: 0.15 > 0.045 (3.33x violation!)
+        lim_win[20] = 0.045;
+        phys_lim_win[20] = 0.045;
+        let mut g = [1.0_f64; N_BANDS];
+        solve_mech_window(&zir, &win, &lim_win, &phys_lim_win, 0, 64, 0.999_999, &mut g);
+        assert!(
+            (g[2] * 0.15) <= 0.045 * 1.02,
+            "[H3] falling limit ramp bypassed water-filling: g[2]={}, v={}",
+            g[2],
+            g[2] * 0.15
+        );
+
+        let mut win2 = [[0.0_f32; UWIN_MAX]; N_BANDS];
+        let lim_zero = [0.0_f64; UWIN_MAX];
+        let phys_ok = [0.045_f64; UWIN_MAX];
+        win2[2][5] = 0.01;
+        let mut g2 = [1.0_f64; N_BANDS];
+        solve_mech_window(&zir, &win2, &lim_zero, &phys_ok, 0, 64, 0.999_999, &mut g2);
+        assert!(
+            (g2[2] - 1.0).abs() < 1e-9,
+            "[H3] lim_win==0.0 crushed safe pre-ringing to g={}",
+            g2[2]
         );
     }
 }

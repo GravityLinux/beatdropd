@@ -41,7 +41,7 @@ const MAX_SCRATCH: usize = 2048;
 const DEFAULT_MAX_ORDER: i32 = 10;
 /// Default `AUToneMeister` `AlgorithmVersion` (param 12).
 const DEFAULT_ALG_VER: i32 = 1;
-/// Exact `1 / sqrt(2)` matching `stage08_tone3.c` (`0.7071067811865476`).
+/// Exact `1 / sqrt(2)` (`0.7071067811865476`).
 const INV_SQRT2: f64 = f64::from_bits(0x3fe6_a09e_667f_3bce);
 /// Single-precision `1 / sqrt(2)` for mono Hilbert detector scaling.
 const INV_SQRT2_F32: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -75,7 +75,7 @@ fn gain_db_to_f32(db: f64) -> f32 {
 }
 
 // =========================================================================
-// 1. Static biquad coefficient designers (1:1 with stage08_tone3.c + fleet)
+// 1. Static biquad coefficient designers (AUToneMeister + fleet filter types)
 // =========================================================================
 
 #[derive(Clone, Copy, Debug)]
@@ -786,13 +786,7 @@ impl DynBspLut {
     #[inline(always)]
     fn eval(&self, lv: f32) -> f32 {
         let lv = if lv > -100.0f32 { lv } else { -100.0f32 };
-        let mut p = (lv + 100.0f32) * 0.43f32;
-        if p < 0.0f32 {
-            p = 0.0f32;
-        }
-        if p > 43.0f32 {
-            p = 43.0f32;
-        }
+        let p = ((lv + 100.0f32) * 0.43f32).clamp(0.0f32, 43.0f32);
         let ki = p.floor() as usize;
         let t = p - (ki as f32);
         self.af[ki]
@@ -1209,10 +1203,15 @@ impl DynPeakingState {
 
         self.lp_g.process(&scratch.gin[..m], &mut scratch.gout[..m]);
 
-        for c in 0..n_ch {
+        for (c, (ch_slice, au_slice)) in channels
+            .iter_mut()
+            .zip(scratch.au_out.iter())
+            .enumerate()
+            .take(n_ch)
+        {
             if (self.ch_mask & (1u32 << c)) != 0 {
-                let ch = &mut channels[c][..m];
-                let au = &scratch.au_out[c][..m];
+                let ch = &mut ch_slice[..m];
+                let au = &au_slice[..m];
                 let gout = &scratch.gout[..m];
                 for k in 0..m {
                     let gm1 = gout[k] - 1.0f32;
@@ -1463,11 +1462,11 @@ impl DynLowShelfState {
                     };
                 }
 
-                for c in 0..n_ch {
+                for (c, ch_slice) in channels.iter_mut().enumerate().take(n_ch) {
                     if (self.ch_mask & (1u32 << c)) == 0 {
                         continue;
                     }
-                    let ch = &mut channels[c][k..k + n];
+                    let ch = &mut ch_slice[k..k + n];
                     let mut zo = self.z_old[c];
                     let mut zn = self.z_new[c];
                     for j in 0..n {
@@ -1501,14 +1500,14 @@ impl DynLowShelfState {
                 }
             } else {
                 let gm1 = scratch.gout[k] - 1.0f32;
-                for c in 0..n_ch {
+                for (c, ch_slice) in channels.iter_mut().enumerate().take(n_ch) {
                     if (self.ch_mask & (1u32 << c)) == 0 {
                         continue;
                     }
-                    let x = channels[c][k];
+                    let x = ch_slice[k];
                     let y_o = self.f_b0o.mul_add(x, self.z_old[c]);
                     self.z_old[c] = (-self.f_a1o).mul_add(y_o, self.f_b0o * x);
-                    channels[c][k] = x + gm1 * y_o;
+                    ch_slice[k] = x + gm1 * y_o;
                 }
                 k += 1;
             }
@@ -1598,12 +1597,12 @@ impl DynHighShelfState {
             return;
         }
 
-        for k in 0..m {
+        for (k, sc_slot) in scratch.sc_out.iter_mut().enumerate().take(m) {
             let x_sc = match self.sc1 {
                 Some(c1) => (channels[self.sc0][k] + channels[c1][k]) as f64,
                 None => channels[self.sc0][k] as f64,
             };
-            scratch.sc_out[k] = self.sc_hp.step(x_sc) as f32;
+            *sc_slot = self.sc_hp.step(x_sc) as f32;
         }
 
         if self.ar_en {
@@ -1658,19 +1657,24 @@ impl DynHighShelfState {
 
         self.lp_g.process(&scratch.gin[..m], &mut scratch.gout[..m]);
 
-        for k in 0..m {
+        for (k, &g_k) in scratch.gout.iter().enumerate().take(m) {
             if (k & 15) == 0 {
-                let g_db = 20.0 * (scratch.gout[k] as f64).max(1e-6).log10();
-                for c in 0..n_ch {
+                let g_db = 20.0 * (g_k as f64).max(1e-6).log10();
+                for (c, hs) in self.hs_ch.iter_mut().enumerate().take(n_ch) {
                     if (self.ch_mask & (1u32 << c)) != 0 {
-                        self.hs_ch[c].set_first_order_hs(self.f0, g_db, fs);
+                        hs.set_first_order_hs(self.f0, g_db, fs);
                     }
                 }
             }
-            for c in 0..n_ch {
+            for (c, (ch_slice, hs)) in channels
+                .iter_mut()
+                .zip(self.hs_ch.iter_mut())
+                .enumerate()
+                .take(n_ch)
+            {
                 if (self.ch_mask & (1u32 << c)) != 0 {
-                    let x = channels[c][k] as f64;
-                    channels[c][k] = self.hs_ch[c].step(x) as f32;
+                    let x = ch_slice[k] as f64;
+                    ch_slice[k] = hs.step(x) as f32;
                 }
             }
         }
@@ -1737,6 +1741,7 @@ struct ToneCore {
     phase_flip_mask: u32,
     fold_phase_flip: bool,
     n_sec: usize,
+    slot_caps: Vec<usize>,
     biquadm: Option<BiquadmSetup>,
     dyn_slots: Vec<DynSlot>,
     // Pre-allocated RT scratch (zero allocs in steady-state process())
@@ -1771,13 +1776,17 @@ impl ToneCore {
             }
         }
 
-        // Compute worst-case static section count across base & all morph points so live
-        // coefficient updates never need to resize `BiquadmSetup`.
+        // Compute worst-case static section count per slot across base, morph vertices,
+        // and intermediate continuous-order shelf crossings (`f0 ≈ q` expands to
+        // `DEFAULT_MAX_ORDER / 2 + 1` sections per shelf edge) so live coefficient updates
+        // never truncate trailing slots or shift downstream biquad state registers.
         let mut tmp_secs = Vec::with_capacity(32);
         let mut ch_secs: Vec<Vec<BiquadSec>> = (0..n_ch).map(|_| Vec::with_capacity(64)).collect();
         let mut max_ch_cap = vec![0usize; n_ch];
+        let mut slot_caps = vec![0usize; slots.len()];
+        let max_cont_shelf_edge = (DEFAULT_MAX_ORDER / 2 + 1) as usize;
 
-        for slot in slots {
+        for (slot_idx, slot) in slots.iter().enumerate() {
             if is_dynamic_type(slot.filter_type) {
                 continue;
             }
@@ -1788,22 +1797,37 @@ impl ToneCore {
                 design_static_slot(slot, pt.freq_hz as f32, pt.gain_db as f32, sr, &mut tmp_secs);
                 slot_max = slot_max.max(tmp_secs.len());
             }
-            for c in 0..n_ch.min(32) {
+            if !slot.morph_points.is_empty() {
+                match slot.filter_type {
+                    ToneFilterType::FirstOrderShelf => {
+                        slot_max = slot_max.max(max_cont_shelf_edge);
+                    }
+                    ToneFilterType::BandShelf => {
+                        slot_max = slot_max.max(2 * max_cont_shelf_edge);
+                    }
+                    _ => {}
+                }
+            }
+            slot_caps[slot_idx] = slot_max;
+            for (c, cap) in max_ch_cap.iter_mut().enumerate().take(n_ch.min(32)) {
                 if (slot.channel_mask & (1u32 << c)) != 0 {
-                    max_ch_cap[c] += slot_max;
+                    *cap += slot_max;
                 }
             }
         }
 
-        // Build exact base f64 coefficient table.
-        for slot in slots {
+        // Build exact base f64 coefficient table (padding variable-order morphing shelf slots
+        // to their reserved `slot_caps[slot_idx]` with identity sections).
+        for (slot_idx, slot) in slots.iter().enumerate() {
             if is_dynamic_type(slot.filter_type) {
                 continue;
             }
             design_static_slot(slot, slot.freq_hz as f32, slot.gain_db as f32, sr, &mut tmp_secs);
-            for c in 0..n_ch.min(32) {
+            let pad = slot_caps[slot_idx].saturating_sub(tmp_secs.len());
+            for (c, secs) in ch_secs.iter_mut().enumerate().take(n_ch.min(32)) {
                 if (slot.channel_mask & (1u32 << c)) != 0 {
-                    ch_secs[c].extend_from_slice(&tmp_secs);
+                    secs.extend_from_slice(&tmp_secs);
+                    secs.extend(std::iter::repeat_n(BiquadSec::identity(), pad));
                 }
             }
         }
@@ -1814,10 +1838,10 @@ impl ToneCore {
         let biquadm = if n_sec > 0 && n_ch > 0 {
             let mut coeffs_f64 = vec![0.0_f64; n_sec * n_ch * 5];
             for s in 0..n_sec {
-                for c in 0..n_ch {
+                for (c, ch_s) in ch_secs.iter().enumerate().take(n_ch) {
                     let base = (s * n_ch + c) * 5;
-                    let sec = if s < ch_secs[c].len() {
-                        ch_secs[c][s]
+                    let sec = if s < ch_s.len() {
+                        ch_s[s]
                     } else {
                         BiquadSec::identity()
                     };
@@ -1854,6 +1878,7 @@ impl ToneCore {
             phase_flip_mask,
             fold_phase_flip,
             n_sec,
+            slot_caps,
             biquadm,
             dyn_slots,
             dyn_scratch: DynScratch::new(has_dyn, n_ch),
@@ -1875,15 +1900,19 @@ impl ToneCore {
             for ch in &mut self.ch_secs {
                 ch.clear();
             }
-            for slot in slots {
+            for (slot_idx, slot) in slots.iter().enumerate() {
                 if is_dynamic_type(slot.filter_type) {
                     continue;
                 }
                 let (f_hz, g_db) = eval_slot_morph(slot, morph_param, morph_from_taper_db);
                 design_static_slot(slot, f_hz, g_db, self.sr, &mut self.tmp_secs);
-                for c in 0..self.n_ch.min(32) {
+                let cap = self.slot_caps.get(slot_idx).copied().unwrap_or(self.tmp_secs.len());
+                let take = self.tmp_secs.len().min(cap);
+                let pad = cap.saturating_sub(take);
+                for (c, secs) in self.ch_secs.iter_mut().enumerate().take(self.n_ch.min(32)) {
                     if (slot.channel_mask & (1u32 << c)) != 0 {
-                        self.ch_secs[c].extend_from_slice(&self.tmp_secs);
+                        secs.extend_from_slice(&self.tmp_secs[..take]);
+                        secs.extend(std::iter::repeat_n(BiquadSec::identity(), pad));
                     }
                 }
             }
@@ -2199,9 +2228,9 @@ impl ToneBank {
                 let lim = self.ramp_len + 1;
                 if self.xfade_pos < lim {
                     // Copy FULL block of raw input into `old_buf` so AR=1 block RMS in
-                    // `old_core` sees the full block size `m` (matching `xf_run` in C99).
-                    for c in 0..n_ch {
-                        self.old_buf[c][..m].copy_from_slice(&channels[c][..m]);
+                    // `old_core` sees the full block size `m` (matching block-aligned startup xfade).
+                    for (dst, src) in self.old_buf.iter_mut().zip(channels.iter()).take(n_ch) {
+                        dst[..m].copy_from_slice(&src[..m]);
                     }
                     self.main_core.process_block(channels, m);
 
@@ -2234,9 +2263,11 @@ impl ToneBank {
                                 0.0f32
                             };
                         }
-                        for c in 0..n_ch {
-                            let old_ch = &self.old_buf[c][k..k + take];
-                            let new_ch = &mut channels[c][k..k + take];
+                        for (old_buf_c, new_buf_c) in
+                            self.old_buf.iter().zip(channels.iter_mut()).take(n_ch)
+                        {
+                            let old_ch = &old_buf_c[k..k + take];
+                            let new_ch = &mut new_buf_c[k..k + take];
                             for i in 0..take {
                                 let t1 = old_ch[i] * omw[i];
                                 let t2 = new_ch[i] * w[i];

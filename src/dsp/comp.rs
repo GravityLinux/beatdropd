@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Clean-room bit-exact pure-Rust port of Stage `07_Comp` (`AUMeisterStueck` / `mstk`).
+//! Clean-room bit-exact pure-Rust implementation of Stage `07_Comp` (`AUMeisterStueck` / `mstk`).
 //!
-//! 1:1 port of `stages/stage07_comp.c` using only `crate::primitives::*` and
-//! `crate::config::*` with zero `unsafe` and zero real-time heap allocations
-//! for block sizes `n <= 2048`.
+//! Uses only `crate::primitives::*` and `crate::config::*` with zero `unsafe` and
+//! zero real-time heap allocations for block sizes `n <= 2048`.
 
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
@@ -18,7 +17,7 @@ use crate::primitives::vdsp_vec::{sve, vdbcon, vpoly_inplace, vsdiv};
 const DEFAULT_SCRATCH_CAP: usize = 2048;
 
 // =========================================================================
-// Scalar TDF-II FMA biquad (exact match to stage07_comp.c ScalarBq)
+// Scalar TDF-II FMA biquad
 // =========================================================================
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -122,12 +121,12 @@ fn ovs_freq_ratio(order: i32) -> f64 {
 fn make_ovs_peaking(fp: f64, order: i32, fs: f64) -> ScalarBq {
     const PIF: f32 = std::f32::consts::PI;
     const LOG2EF: f32 = std::f32::consts::LOG2_E;
-    const S32: f32 = 0.866_025_403_784_438_6;
+    const S32: f32 = 0.866_025_4;
 
     if order == 4 && (fs - 48000.0).abs() < 1e-6 {
         const AID37_OVS: [(f64, u32, u32, u32, u32, u32); 6] = [
             (
-                200.00006103515625 * 0.80408406257629395,
+                200.00006103515625 * 0.804084062576294,
                 0x3f80_8e86,
                 0xbffd_b1bc,
                 0x3f7a_6334,
@@ -135,7 +134,7 @@ fn make_ovs_peaking(fp: f64, order: i32, fs: f64) -> ScalarBq {
                 0x3f7b_7cc0,
             ),
             (
-                200.00006103515625 / 0.80408406257629395,
+                200.00006103515625 / 0.804084062576294,
                 0x3f80_dc7c,
                 0xbffc_68d1,
                 0x3f77_5d2d,
@@ -143,7 +142,7 @@ fn make_ovs_peaking(fp: f64, order: i32, fs: f64) -> ScalarBq {
                 0x3f79_0dd8,
             ),
             (
-                1102.7935791015625 * 0.80408406257629395,
+                1102.7935791015625 * 0.804084062576294,
                 0x3f83_0904,
                 0xbff2_9a0d,
                 0x3f62_6a30,
@@ -151,7 +150,7 @@ fn make_ovs_peaking(fp: f64, order: i32, fs: f64) -> ScalarBq {
                 0x3f68_1641,
             ),
             (
-                1102.7935791015625 / 0.80408406257629395,
+                1102.7935791015625 / 0.804084062576294,
                 0x3f84_a71a,
                 0xbfea_a1db,
                 0x3f53_981b,
@@ -159,7 +158,7 @@ fn make_ovs_peaking(fp: f64, order: i32, fs: f64) -> ScalarBq {
                 0x3f5b_f8f9,
             ),
             (
-                7982.1142578125 * 0.80408406257629395,
+                7982.1142578125 * 0.804084062576294,
                 0x3f93_7772,
                 0xbf89_7a1c,
                 0x3ecc_13a4,
@@ -167,7 +166,7 @@ fn make_ovs_peaking(fp: f64, order: i32, fs: f64) -> ScalarBq {
                 0x3efb_c548,
             ),
             (
-                7982.1142578125 / 0.80408406257629395,
+                7982.1142578125 / 0.804084062576294,
                 0x3f9b_1439,
                 0xbf0d_ece4,
                 0x3e6f_aefb,
@@ -427,7 +426,7 @@ impl BandState {
                     gdb += boost;
                 }
             }
-            self.knots[j] = expf((gdb + self.makeup_db) * 0.115_129_254_649_702_29f32);
+            self.knots[j] = expf((gdb + self.makeup_db) * ((std::f64::consts::LN_10 / 20.0) as f32));
         }
 
         const INV6: f32 = 1.0f32 / 6.0f32;
@@ -470,13 +469,8 @@ impl BandState {
     }
 
     #[inline(always)]
-    fn eval_bspline_db(&self, mut db: f32) -> f32 {
-        if db < -100.0f32 {
-            db = -100.0f32;
-        }
-        if db > 20.0f32 {
-            db = 20.0f32;
-        }
+    fn eval_bspline_db(&self, db: f32) -> f32 {
+        let db = db.clamp(-100.0f32, 20.0f32);
         let t = (db + 100.0f32) * (1.0f32 / 12.0f32);
         let mut k = t.floor() as i32;
         if k < 0 {
@@ -523,7 +517,7 @@ impl BandState {
                     dl = self.ovs_bq[0][e].step(dl);
                     dr = self.ovs_bq[1][e].step(dr);
                 }
-                if ((self.sample_idx + (i as u64)) % (s as u64)) == 0 {
+                if (self.sample_idx + (i as u64)).is_multiple_of(s as u64) {
                     let mut pk = dl.abs();
                     let pr = dr.abs();
                     if pr > pk {
@@ -548,7 +542,7 @@ impl BandState {
                 vdbcon(&pks_buf[..n_dec], 1.0f32, &mut db_buf[..n_dec], true);
             }
 
-            if (self.sample_idx % (s as u64)) == 0 && n_dec > 0 {
+            if self.sample_idx.is_multiple_of(s as u64) && n_dec > 0 {
                 // Aligned fast path: exact polyphase vDSP_conv across n_dec outputs
                 g_in_buf[..p - 1].copy_from_slice(&self.dec_hist[1..p]);
                 for m in 0..n_dec {
@@ -639,19 +633,11 @@ impl BandState {
                 0.0f32,
             ];
             for v in &mut x_l[..n] {
-                if *v < LO_CLIP {
-                    *v = LO_CLIP;
-                } else if *v > HI_CLIP {
-                    *v = HI_CLIP;
-                }
+                *v = v.clamp(LO_CLIP, HI_CLIP);
             }
             vpoly_inplace(&sat_coef, &mut x_l[..n]);
             for v in &mut x_r[..n] {
-                if *v < LO_CLIP {
-                    *v = LO_CLIP;
-                } else if *v > HI_CLIP {
-                    *v = HI_CLIP;
-                }
+                *v = v.clamp(LO_CLIP, HI_CLIP);
             }
             vpoly_inplace(&sat_coef, &mut x_r[..n]);
         }
@@ -775,7 +761,7 @@ impl Stage07Comp {
         let mut n_enabled_bands = 0usize;
         let mut single_band_idx = None;
         for k in 0..4 {
-            let en = cfg.bands.get(k).map_or(false, |b| b.enabled);
+            let en = cfg.bands.get(k).is_some_and(|b| b.enabled);
             if en {
                 n_enabled_bands += 1;
                 single_band_idx = Some(k);
@@ -846,9 +832,9 @@ impl Stage07Comp {
 
         let bands: [BandState; 4] = std::array::from_fn(|k| {
             let bcfg = cfg.bands.get(k);
-            let enable = bcfg.map_or(false, |v| v.enabled);
-            let bypass = bcfg.map_or(true, |v| v.bypassed);
-            let muted = bcfg.map_or(false, |v| v.muted);
+            let enable = bcfg.is_some_and(|v| v.enabled);
+            let bypass = bcfg.is_none_or(|v| v.bypassed);
+            let muted = bcfg.is_some_and(|v| v.muted);
             let stride = STRIDES[k];
             let hold_samples = ((HOLD_MS[k] as f64) * 0.001 * sr).round() as usize;
             let hold_dec = hold_samples / stride + 1;
@@ -870,7 +856,7 @@ impl Stage07Comp {
                 let s = stride;
                 let tlen = 2 * s - 1;
                 let hlen = 48 + tlen - 1;
-                let p = (hlen + s - 1) / s;
+                let p = hlen.div_ceil(s);
                 let mut tri = [0.0f32; 16];
                 for j in 0..tlen {
                     let dist = (j as isize - (s as isize - 1)).unsigned_abs();

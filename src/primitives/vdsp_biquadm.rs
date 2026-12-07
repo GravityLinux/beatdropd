@@ -98,6 +98,26 @@ impl Biquad3Tier {
         }
     }
 
+    /// Updates single-precision coefficients `[b0, b1, b2, a1, a2]` and rebuilds
+    /// the 3-tier lookahead tables while preserving internal delay state `(z1, z2)`.
+    pub fn set_coeffs_keep_state(&mut self, b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) {
+        let (h, c1, c2) = build_lookahead_tables([
+            b0 as f64,
+            b1 as f64,
+            b2 as f64,
+            a1 as f64,
+            a2 as f64,
+        ]);
+        self.b0 = b0;
+        self.b1 = b1;
+        self.b2 = b2;
+        self.a1 = a1;
+        self.a2 = a2;
+        self.h = h;
+        self.c1 = c1;
+        self.c2 = c2;
+    }
+
     /// Resets internal TDF-II delay registers `(z1, z2)` to `0.0`.
     pub fn reset(&mut self) {
         self.z1 = 0.0;

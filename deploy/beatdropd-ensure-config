@@ -109,8 +109,8 @@ if id -u beatdropd >/dev/null 2>&1; then
     done
 fi
 
-if ! has_config; then
-    echo "beatdropd-ensure-config: failed to extract AID${aid} speaker config into $STATE_DIR" >&2
+if ! config_valid; then
+    echo "beatdropd-ensure-config: failed to extract valid AID${aid} speaker config into $STATE_DIR" >&2
     exit 1
 fi
 

@@ -4,21 +4,22 @@
 //! Zero heap allocations during steady-state RT processing. Mirrors Apple's
 //! `AULoudspeakerManagerV2` architecture while enforcing strict physical safety
 //! invariants under overlapping failure modes:
-//! - Multiband displacement limiting (2-stage minimum-phase dynamic low-shelf)
-//!   + lookahead post-shelf broadband excursion backup (`<= 1.02x X_max` at all freqs)
-//! - Multiband cone-velocity limiting (2-section flat-top minimum-phase resonance notch)
-//!   + lookahead post-notch broadband velocity backup (`<= 1.05x V_max` at all freqs)
+//! - On 352-sample `lsm2` configs (`LsmMechEngine`): 5-band linear-phase FIR
+//!   (640-pt overlap-save DFT), Thiele-Small velocity/displacement predictors,
+//!   cross-channel psychoacoustic masking, and unified `Disp -> Vel -> SamplePeak`
+//!   water-filling with hard physical ratio backstop
+//! - On non-352 configs (`spp3`/`atsp`): minimum-phase displacement low-shelf &
+//!   resonance velocity notch with lookahead broadband excursion/velocity backup
 //! - Sample-peak limiting with pilot-tone headroom reservation (`amplitude_limit - pilot_headroom`)
 //! - Optional 4-timescale Class-D boost-rail power limiting (`ControlPower`, broadband all-ch linked,
-//!   unbounded emergency cut on sustained 1s/60s rail overload)
+//!   bounded by `max_attenuation_db`)
 //! - 2-node Foster RC thermal limiting (lookahead-synchronized outgoing-buffer power prediction,
 //!   broadband `thermal_link_group` linked, instant hard ceiling clamp below `hard_limit_c`,
 //!   configurable slow cooldown release, fsync'd boot-id/monotonic restart persistence)
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,7 +28,12 @@ use crate::config::{
 };
 use crate::excursion::ExcursionModel;
 use crate::lsm_mech::{LSM_TOTAL_DELAY, LsmChannelTelemetry, LsmMechEngine};
-use crate::thermal::{DriverThermalState, ThermalModel, ThermalSnapshot, ThermalTelemetry};
+use crate::thermal::{DriverThermalState, ThermalModel, ThermalSnapshot};
+#[cfg(test)]
+use crate::thermal::ThermalTelemetry;
+
+/// Optional per-channel closed-loop voltage/current sense slices `(V_volts, I_amps)`.
+pub type ViSenseSlice<'a> = Option<&'a [Option<(&'a [f32], &'a [f32])>]>;
 
 /// Maximum supported speaker channels (enforced in `SafetyEngine::new` and `DeviceConfig::validate`).
 pub const MAX_SAFETY_CHANNELS: usize = 64;
@@ -35,19 +41,13 @@ pub const MAX_SAFETY_CHANNELS: usize = 64;
 /// and steady-state RT processing never heap-allocates.
 const MAX_RT_SUBBLOCK: usize = 256;
 
-/// Per-driver live telemetry snapshot.
+/// Per-driver live telemetry snapshot (used by safety regression tests).
+#[cfg(test)]
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct ChannelTelemetry {
-    pub name: String,
     pub thermal: ThermalTelemetry,
     pub thermal_gain: f64,
     pub power_gain: f64,
-    pub fast_gain: f64,
-    pub vel_band_gain: f64,
-    pub disp_band_gain: f64,
-    pub peak_excursion_ratio: f64,
-    pub peak_velocity_ratio: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -594,19 +594,9 @@ impl SafetyEngine {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn num_channels(&self) -> usize {
-        self.channels.len()
-    }
-
-    #[allow(dead_code)]
-    pub fn latency_samples(&self) -> usize {
-        self.lookahead_samples
-    }
-
     /// Assume a conservatively warm speaker state across all drivers (used when thermal state
     /// persistence file is missing, corrupt, or untrusted after an unclean reboot).
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn assume_warm_start(&mut self) {
         for ch in &mut self.channels {
             ch.thermal.assume_warm_start();
@@ -616,11 +606,7 @@ impl SafetyEngine {
     /// Process planar driver buffers in-place (`audio[ch][frame]`).
     /// Internally chunks into `<= MAX_RT_SUBBLOCK` frames so zero heap allocations occur
     /// in RT context and thermal/power predictions stay tightly synchronized with `delay_buf`.
-    pub fn process_planar(
-        &mut self,
-        audio: &mut [&mut [f32]],
-        vi_sense: Option<&[Option<(&[f32], &[f32])>]>,
-    ) {
+    pub fn process_planar(&mut self, audio: &mut [&mut [f32]], vi_sense: ViSenseSlice<'_>) {
         let n_ch = self.channels.len();
         assert_eq!(audio.len(), n_ch, "channel count mismatch");
         let total_frames = if n_ch == 0 { 0 } else { audio[0].len() };
@@ -646,7 +632,7 @@ impl SafetyEngine {
     fn process_subblock(
         &mut self,
         audio: &mut [&mut [f32]],
-        vi_sense: Option<&[Option<(&[f32], &[f32])>]>,
+        vi_sense: ViSenseSlice<'_>,
         offset: usize,
         n_frames: usize,
     ) {
@@ -1126,7 +1112,7 @@ impl SafetyEngine {
         self.power_rail.update(0.0, n_ch, dt);
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn set_hw_volts_full_scale(&mut self, hw_vfs: f64) {
         if !hw_vfs.is_finite() || hw_vfs <= 0.0 {
             return;
@@ -1152,26 +1138,16 @@ impl SafetyEngine {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn telemetry(&self) -> Vec<ChannelTelemetry> {
         self.channels
             .iter()
             .map(|ch| ChannelTelemetry {
-                name: ch.name.clone(),
                 thermal: ch.thermal.telemetry(),
                 thermal_gain: ch.thermal_gain,
                 power_gain: self.power_rail.gain,
-                fast_gain: ch.fast_gain,
-                vel_band_gain: ch.vel_gain,
-                disp_band_gain: ch.disp_gain,
-                peak_excursion_ratio: ch.last_peak_excursion_ratio,
-                peak_velocity_ratio: ch.last_peak_velocity_ratio,
             })
             .collect()
-    }
-
-    pub fn snapshot(&self, now_unix_s: u64) -> ThermalSnapshot {
-        self.snapshot_with_clean(now_unix_s, false)
     }
 
     pub fn snapshot_with_clean(&self, now_unix_s: u64, clean_shutdown: bool) -> ThermalSnapshot {
@@ -1190,7 +1166,7 @@ impl SafetyEngine {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn restore_snapshot(&mut self, snapshot: &ThermalSnapshot, now_unix_s: u64) {
         let (cur_boot_id, cur_boottime_s) = current_boot_id_and_boottime();
         // H10 / C12 fix: prefer Linux kernel boot_id + monotonic CLOCK_BOOTTIME so NTP
@@ -1249,32 +1225,18 @@ impl SafetyEngine {
     }
 
     /// Atomically persist thermal state with `fsync()` on both temp file and parent directory (C12).
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn save_state_file(&self, path: &Path) -> std::io::Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let snap = self.snapshot_with_clean(now, true);
-        let json = serde_json::to_vec_pretty(&snap)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
+        snap.save_atomic(path)
     }
 
     /// Load thermal state file; if missing or corrupt, conservatively assume a warm reboot (C12).
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn load_state_file(&mut self, path: &Path) -> std::io::Result<bool> {
         if !path.exists() {
             self.assume_warm_start();

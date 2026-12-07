@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#![allow(dead_code)]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 //! Zero-UAPI Linux ALSA speaker safety watchdog client + deterministic test mock.
 //!
 //! Uses standard upstream ALSA control ioctls (`<uapi/sound/asound.h>`) against
@@ -15,12 +15,11 @@
 //!   -> ALSA core unlocks the kcontrol -> `macaudio_slk_unlock()` immediately hardware-mutes
 //!   and drops SDZ / stops AOP DMA.
 
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-/// Default ALSA control device path (auto-discovery scans `/dev/snd/controlC0..31`).
-pub const DEFAULT_CONTROL_DEVICE: &str = "/dev/snd/controlC0";
 /// Existing ALSA mixer kcontrol name driving the 50 ms hard-IRQ speaker safety watchdog.
 pub const SPEAKER_UNLOCK_KCTL: &str = "Speaker Volume Unlock";
 /// Existing read-only ALSA mixer kcontrol reporting kernel speaker protection fault flags.
@@ -92,8 +91,11 @@ impl Default for LeaseParams {
 /// Protection status read from `"Speaker Volume Unlock"` + `"Speaker Protection Fault"`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LeaseStatus {
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub armed: u32,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub muted: u32,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub timeout_ms: u32,
     pub fault_flags: u32,
 }
@@ -106,8 +108,6 @@ pub enum LeaseError {
         #[source]
         source: std::io::Error,
     },
-    #[error("no ALSA card exposes '{kctl}'")]
-    NotFound { kctl: &'static str },
     #[error("ALSA control ioctl '{op}' failed: {source}")]
     Ioctl {
         op: &'static str,
@@ -158,10 +158,10 @@ impl DriverGainTarget {
 }
 
 fn amp_control_matches_target(ctl_name: &str, t: &DriverGainTarget) -> bool {
-    if let Some(want_role) = DriverRole::from_alsa_label(ctl_name) {
-        if want_role != t.role {
-            return false;
-        }
+    if let Some(want_role) = DriverRole::from_alsa_label(ctl_name)
+        && want_role != t.role
+    {
+        return false;
     }
     !ChannelSide::from_alsa_label(ctl_name).conflicts_with(t.side)
 }
@@ -205,7 +205,6 @@ pub(crate) fn expected_vfs_for_amp_control(
 /// - Any driver that did not match a specific named control falls back to the **global maximum**
 ///   across all observed speaker amp controls.
 /// - Returns `None` when no valid readings are present (e.g. AOP-managed boards).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn resolve_per_driver_hw_vfs(
     readings: &[(String, f64)],
     targets: &[DriverGainTarget],
@@ -306,13 +305,13 @@ pub(crate) fn verify_speaker_channel_map(
                 drv.name
             ));
         }
-        if hw_role == DriverRole::Tweeter || cfg.output_channels <= 4 || check_6ch_woofer_sides {
-            if ChannelSide::from_alsa_label(hw).conflicts_with(drv.side()) {
-                return Err(format!(
-                    "channel {idx} side mismatch: hardware slot is '{hw}' but config driver is '{}'",
-                    drv.name
-                ));
-            }
+        if (hw_role == DriverRole::Tweeter || cfg.output_channels <= 4 || check_6ch_woofer_sides)
+            && ChannelSide::from_alsa_label(hw).conflicts_with(drv.side())
+        {
+            return Err(format!(
+                "channel {idx} side mismatch: hardware slot is '{hw}' but config driver is '{}'",
+                drv.name
+            ));
         }
     }
     Ok(())
@@ -512,22 +511,6 @@ pub mod linux {
                 unlock_id,
                 fault_id,
                 locked: true,
-            })
-        }
-
-        /// Auto-discover `/dev/snd/controlC0..31` exposing `"Speaker Volume Unlock"`.
-        pub fn open_auto() -> Result<Self, LeaseError> {
-            for card in 0..32u32 {
-                let path = PathBuf::from(format!("/dev/snd/controlC{card}"));
-                if !path.exists() {
-                    continue;
-                }
-                if let Ok(lease) = Self::open(&path) {
-                    return Ok(lease);
-                }
-            }
-            Err(LeaseError::NotFound {
-                kctl: SPEAKER_UNLOCK_KCTL,
             })
         }
 
@@ -852,9 +835,16 @@ pub mod linux {
                         source: std::io::Error::last_os_error(),
                     });
                 }
-                let val = unsafe { ev.value.integer[0] };
                 let max_cap = unsafe { info.value.integer.max };
-                if val > max_cap {
+                let count = (info.count as usize).clamp(1, 128);
+                let mut val = i64::MIN;
+                for ch_i in 0..count {
+                    let v = unsafe { ev.value.integer[ch_i] } as i64;
+                    if v > val {
+                        val = v;
+                    }
+                }
+                if val > max_cap as i64 {
                     return Err(LeaseError::HardwareMismatch(format!(
                         "{name} readback {val} exceeds kernel cap {max_cap}"
                     )));
@@ -913,6 +903,7 @@ pub mod linux {
 // Deterministic in-process mock watchdog (for unit tests & macOS development)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 #[derive(Debug)]
 pub struct MockLease {
     armed: bool,
@@ -923,6 +914,7 @@ pub struct MockLease {
     pub mute_count: u64,
 }
 
+#[cfg(test)]
 impl Default for MockLease {
     fn default() -> Self {
         Self {
@@ -936,6 +928,7 @@ impl Default for MockLease {
     }
 }
 
+#[cfg(test)]
 impl MockLease {
     pub fn is_effectively_muted(&self) -> bool {
         if !self.armed {
@@ -948,6 +941,7 @@ impl MockLease {
     }
 }
 
+#[cfg(test)]
 impl SpeakerLease for MockLease {
     fn unmute(&mut self, params: LeaseParams) -> Result<(), LeaseError> {
         self.timeout = Duration::from_millis(params.timeout_ms.max(1) as u64);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Clean-room bit-exact pure-Rust implementation of Stage 01: `AULoudnessNormalizer` (`Norm` / `ldnm`).
 //!
-//! Architecture (0 ULP parity with macOS ARM64 `stage01_norm.c` on stereo 48 kHz):
+//! Architecture (0 ULP parity with macOS ARM64 `AULoudnessNormalizer` on stereo 48 kHz):
 //! - Audio path:
 //!   - Exact lookahead delay (`cfg.lookahead_samples`, 144 samples = 3.000 ms @ 48 kHz).
 //!   - Pure broadband L/R-linked scalar gain `g[i]` multiplying delayed samples.
@@ -29,8 +29,8 @@
 //!   - Branch 3: 4096-sample hop 600x64 (0.800 s) boxcar -> 3-slot FIFO -> 1001-bin 0.1 dB
 //!     float32 leaky histogram (`[-100.0, 0.0] LKFS`, 11-bin boxcar prior), `vramp` + `vsmsa`
 //!     + scalar `expf` `bin_p`, `sve` / `dotpr` gated sum, float32 quadratic adaptive forgetting
-//!     `tau(R)`, rise-unlock guard (`vdbcon` `L_fast_prev`), and per-chunk -1.500 dB quiet-onset
-//!     detector.
+//!       `tau(R)`, rise-unlock guard (`vdbcon` `L_fast_prev`), and per-chunk -1.500 dB quiet-onset
+//!       detector.
 
 use std::f64::consts::{LN_10, PI};
 
@@ -610,10 +610,13 @@ impl Stage01Norm {
 
             if active_ch == 1 {
                 let ch0 = &channels[0][pos..pos + n];
-                for i in 0..n {
-                    let v = ch0[i] * in_g;
-                    self.x_l[i] = v;
-                    self.x_r[i] = 0.0;
+                for ((xl, xr), &s0) in self.x_l[..n]
+                    .iter_mut()
+                    .zip(self.x_r[..n].iter_mut())
+                    .zip(ch0.iter())
+                {
+                    *xl = s0 * in_g;
+                    *xr = 0.0;
                 }
             } else {
                 let ch0 = &channels[0][pos..pos + n];
@@ -761,17 +764,17 @@ impl Stage01Norm {
                     for i in 0..n {
                         let base = dpos * stride;
                         let g = self.g_buf[i];
-                        for c in 0..active_ch {
+                        for (c, ch_slice) in channels.iter_mut().enumerate().take(active_ch) {
                             let xi = if c == 0 {
                                 self.x_l[i]
                             } else if c == 1 {
                                 self.x_r[i]
                             } else {
-                                channels[c][pos + i] * in_g
+                                ch_slice[pos + i] * in_g
                             };
                             let d = self.delay_buf[base + c];
                             self.delay_buf[base + c] = xi;
-                            channels[c][pos + i] = d * g;
+                            ch_slice[pos + i] = d * g;
                         }
                         dpos += 1;
                         if dpos == dlen {
@@ -792,15 +795,15 @@ impl Stage01Norm {
             } else {
                 for i in 0..n {
                     let g = self.g_buf[i];
-                    for c in 0..active_ch {
+                    for (c, ch_slice) in channels.iter_mut().enumerate().take(active_ch) {
                         let xi = if c == 0 {
                             self.x_l[i]
                         } else if c == 1 {
                             self.x_r[i]
                         } else {
-                            channels[c][pos + i] * in_g
+                            ch_slice[pos + i] * in_g
                         };
-                        channels[c][pos + i] = xi * g;
+                        ch_slice[pos + i] = xi * g;
                     }
                 }
             }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Clean-room bit-exact pure-Rust implementation of Stage 02: `AUVirtualBass` (`VirtBass` / `vben`).
 //!
-//! Architecture (0 ULP parity with macOS ARM64 `02_VirtBass.f32`):
+//! Architecture (0 ULP parity with macOS ARM64 `AUVirtualBass`):
 //! - Stereo Dry High-Pass + Phase-Matching Allpass @ `sr` (48 kHz) via [`BiquadmSetup`] (2 ch):
 //!   `LR(crossover_order) HP(fc) -> AP(wet_lo_order)@fc -> AP(wet_hi_order)@f_hi`
 //! - Mono Low-End & Harmonic Synthesis Subsystem (6:1 multirate `sr <-> sr/6`):
@@ -30,7 +30,7 @@ use crate::primitives::apple_libm::{cosf, expf, powf, sinf, vvtanhf};
 use crate::primitives::vdsp_biquadm::{Biquad3Tier, BiquadmSetup};
 
 const INITIAL_CAP_48K: usize = 2048;
-const INITIAL_CAP_8K: usize = (INITIAL_CAP_48K + 5) / 6 + 2;
+const INITIAL_CAP_8K: usize = INITIAL_CAP_48K.div_ceil(6) + 2;
 const FALLBACK_CHUNK_48K: usize = 512;
 
 #[inline]
@@ -53,7 +53,7 @@ fn design_butt_hp_f32(fc: f64, order: usize, sr: f64, delayed_neg_first: bool) -
     let w0 = ((2.0_f32 * pi_f) * (fc as f32)) / (sr as f32);
     let sn = sinf(w0);
     let cs = cosf(w0);
-    let mut sos = Vec::with_capacity((order + 1) / 2);
+    let mut sos = Vec::with_capacity(order.div_ceil(2));
     for j in 0..(order / 2) {
         let ang = ((((2 * j + 1) as f32) as f64) * (pi_f as f64)
             / (((2 * order) as f32) as f64)) as f32;
@@ -87,7 +87,7 @@ fn design_butt_lp_f32(fc: f64, order: usize, sr: f64, delayed_first: bool) -> Ve
     let w0 = ((2.0_f32 * pi_f) * (fc as f32)) / (sr as f32);
     let sn = sinf(w0);
     let cs = cosf(w0);
-    let mut sos = Vec::with_capacity((order + 1) / 2);
+    let mut sos = Vec::with_capacity(order.div_ceil(2));
     for j in 0..(order / 2) {
         let ang = ((((2 * j + 1) as f32) as f64) * (pi_f as f64)
             / (((2 * order) as f32) as f64)) as f32;
@@ -121,7 +121,7 @@ fn design_butt_ap_f32(fc: f64, order: usize, sr: f64) -> Vec<[f32; 5]> {
     let w0 = ((2.0_f32 * pi_f) * (fc as f32)) / (sr as f32);
     let sn = sinf(w0);
     let cs = cosf(w0);
-    let mut sos = Vec::with_capacity((order + 1) / 2);
+    let mut sos = Vec::with_capacity(order.div_ceil(2));
     for j in 0..(order / 2) {
         let ang = ((((2 * j + 1) as f32) as f64) * (pi_f as f64)
             / (((2 * order) as f32) as f64)) as f32;
@@ -379,8 +379,8 @@ fn apply_nld_buf(nld_type: u32, input: &[f32], out: &mut [f32], scratch: &mut [f
                 scratch[k] = 0.8_f32 * input[k];
             }
             vvtanhf(&mut out[..n], &scratch[..n]);
-            for k in 0..n {
-                out[k] = 3.8_f32 * out[k];
+            for v in &mut out[..n] {
+                *v *= 3.8_f32;
             }
         }
     }
@@ -563,8 +563,8 @@ impl Stage02VirtBass {
 
         if active_ch == 1 {
             let ch0 = &channels[0][off..off + n];
-            for i in 0..n {
-                let mut l = ch0[i];
+            for (i, &s0) in ch0.iter().enumerate() {
+                let mut l = s0;
                 if has_in_gain {
                     l *= ig;
                 }
@@ -631,12 +631,7 @@ impl Stage02VirtBass {
                     let ei = self.env_in.step(y);
                     self.buf_env_in[k] = ei;
                     let denom = if ei > 0.05_f32 { ei } else { 0.05_f32 };
-                    let mut u = y * (1.0_f32 / denom);
-                    if u > 1.2_f32 {
-                        u = 1.2_f32;
-                    } else if u < -1.2_f32 {
-                        u = -1.2_f32;
-                    }
+                    let u = (y * (1.0_f32 / denom)).clamp(-1.2_f32, 1.2_f32);
                     self.buf_pre8[k] = u;
                 }
                 apply_nld_buf(
@@ -723,12 +718,12 @@ impl Stage02VirtBass {
         let og = self.out_gain;
         if active_ch == 1 {
             let out_l = &mut channels[0][off..off + n];
-            for i in 0..n {
+            for (i, dst) in out_l.iter_mut().enumerate() {
                 let mut l = self.buf_dry_l[i] + self.buf_ai[i];
                 if has_out_gain {
                     l *= og;
                 }
-                out_l[i] = l;
+                *dst = l;
             }
         } else {
             let (left, right) = channels.split_at_mut(1);
