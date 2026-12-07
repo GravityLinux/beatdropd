@@ -3,7 +3,7 @@
 //! `libSystem.B.dylib` and Accelerate `vecLib` single-precision math primitives.
 //!
 //! Only the minimal subset used by the 10-stage acoustic DSP pipeline is ported:
-//! - [`expf`], [`exp2f`], [`vvexpf`], [`vvexpf_scalar`]
+//! - [`expf`], [`exp2f`], [`vvexpf_scalar`]
 //! - [`vvtanhf`]
 //! - [`log10f`], [`vvlog10f_scalar`]
 //! - [`sinf`], [`cosf`]
@@ -333,13 +333,6 @@ pub fn vvexpf_scalar(x: f32) -> f32 {
     let p = p.mul_add(r, 1.0);
     let p = p.mul_add(r, 1.0);
     scale_exp2_f32(p, ki)
-}
-
-/// Bit-exact macOS ARM64 Accelerate `vvexpf`.
-pub fn vvexpf(out: &mut [f32], input: &[f32]) {
-    for (o, &x) in out.iter_mut().zip(input.iter()) {
-        *o = vvexpf_scalar(x);
-    }
 }
 
 // =========================================================================

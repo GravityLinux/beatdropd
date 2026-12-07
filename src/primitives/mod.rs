@@ -34,8 +34,7 @@ mod tests {
             f32::from_bits(0x42b1_7217),
             f32::from_bits(0xc2cf_f1b4),
         ];
-        let mut vv_out = [0.0f32; 7];
-        m::vvexpf(&mut vv_out, &vv_in);
+        let vv_out = vv_in.map(m::vvexpf_scalar);
         assert_eq!(vv_out[0].to_bits(), 0x3f80_0000);
         assert_eq!(vv_out[1].to_bits(), 0x3f80_0000);
         assert_eq!(vv_out[2].to_bits(), 0x402d_f854);

@@ -27,17 +27,18 @@
 //!   - Branch 2: 512-sample hop 95-block sliding median of `p_fast` -> `vdbcon`, -5 dB attack /
 //!     0 dB release with exact float32 pole `0x3f7ed2dc` + FMA release.
 //!   - Branch 3: 4096-sample hop 600x64 (0.800 s) boxcar -> 3-slot FIFO -> 1001-bin 0.1 dB
-//!     float32 leaky histogram (`[-100.0, 0.0] LKFS`, 11-bin boxcar prior), `vramp` + `vvexpf`
-//!     `bin_p`, `sve` / `dotpr` gated sum, quadratic adaptive forgetting `tau(R)`, rise-unlock
-//!     guard, and per-chunk -1.500 dB quiet-onset detector.
+//!     float32 leaky histogram (`[-100.0, 0.0] LKFS`, 11-bin boxcar prior), `vramp` + `vsmsa`
+//!     + scalar `expf` `bin_p`, `sve` / `dotpr` gated sum, float32 quadratic adaptive forgetting
+//!     `tau(R)`, rise-unlock guard (`vdbcon` `L_fast_prev`), and per-chunk -1.500 dB quiet-onset
+//!     detector.
 
 use std::f64::consts::{LN_10, PI};
 
 use crate::config::NormConfig;
-use crate::primitives::apple_libm::{expf, log10f, vvexpf, vvexpf_scalar};
+use crate::primitives::apple_libm::{expf, log10f, vvexpf_scalar};
 use crate::primitives::vdsp_biquadm::{Biquad3Tier, BiquadmSetup};
 use crate::primitives::vdsp_conv::dotpr;
-use crate::primitives::vdsp_vec::{sve, vdbcon, vramp};
+use crate::primitives::vdsp_vec::{sve, vdbcon, vramp, vsmul};
 
 const MAX_CHUNK: usize = 512;
 const MED_WIN_LEN: usize = 95;
@@ -356,13 +357,13 @@ impl Stage01Norm {
 
         let dt4k = 4096.0 / sr;
         let mut l_arr = [0.0_f32; DET3_HIST_BINS];
-        let mut x_arr = [0.0_f32; DET3_HIST_BINS];
         let mut bin_p = [0.0_f32; DET3_HIST_BINS];
         vramp(-100.0_f32, 0.1_f32, &mut l_arr);
+        let c_off = 0.691_f32 * LN10_OVER_10_F32;
         for k in 0..DET3_HIST_BINS {
-            x_arr[k] = (l_arr[k] + 0.691_f32) * LN10_OVER_10_F32;
+            let x = l_arr[k].mul_add(LN10_OVER_10_F32, c_off);
+            bin_p[k] = expf(x);
         }
-        vvexpf(&mut bin_p, &x_arr);
 
         let mut hist_w = [0.0_f32; DET3_HIST_BINS];
         let b0 = det3_l2bin(exp_reset_lkfs) as isize;
@@ -443,7 +444,7 @@ impl Stage01Norm {
         if l_m5_f >= l2_f {
             l2_f = l_m5_f;
         } else if l_m0_f < l2_f {
-            l2_f = A_B2_F32.mul_add(l2_f, (1.0_f32 - A_B2_F32) * l_m0_f);
+            l2_f = (1.0_f32 - A_B2_F32).mul_add(l_m0_f - l2_f, l2_f);
         }
         self.l_det2 = l2_f as f64;
     }
@@ -502,7 +503,9 @@ impl Stage01Norm {
                 let l_fast8 = 10.0 * (if pmax > 1e-18 { pmax } else { 1e-18 }).log10();
                 let pf_prev =
                     self.pf64_ring[self.pf64_idx.wrapping_sub(8) & (DET3_PF64_RING - 1)];
-                let l_fast_prev = 10.0 * (if pf_prev > 1e-18 { pf_prev } else { 1e-18 }).log10();
+                let mut l_fp_arr = [0.0_f32; 1];
+                vdbcon(&[pf_prev as f32], 1.0_f32, &mut l_fp_arr, false);
+                let l_fast_prev = l_fp_arr[0] as f64;
 
                 if self.l_i > self.l_d3_track {
                     if (l_fast8 - 2.0) >= self.l_i {
@@ -530,23 +533,23 @@ impl Stage01Norm {
                     w_gt += self.hist_w[j] as f64;
                 }
             }
-            let tau = if w_gt <= 1e-12 {
-                if w_lt > 1e-12 { 2.0 } else { 5.0 }
+            let tau = if w_gt <= 1e-30 {
+                if w_lt > 1e-30 { 2.0 } else { 5.0 }
             } else {
-                let r = w_lt / w_gt;
-                if r >= 10.0_f64.sqrt() {
+                let rf = (w_lt as f32) / (w_gt as f32);
+                if rf >= 10.0_f32.sqrt() {
                     2.0
-                } else if r > 1.0 {
-                    let lr = r.ln() / 2.30259;
-                    5.0 - 12.0 * lr * lr
+                } else if rf > 1.0_f32 {
+                    const K_TAU: f32 = f32::from_bits(0x3df5_c235);
+                    let db = 10.0_f32 * log10f(rf);
+                    (-K_TAU).mul_add(db * db, 5.0_f32) as f64
                 } else {
                     5.0
                 }
             };
             let df = expf((-dt4k / tau) as f32);
-            for w in &mut self.hist_w {
-                *w *= df;
-            }
+            vsmul(&self.hist_w, df, &mut self.hist_scratch);
+            self.hist_w = self.hist_scratch;
         }
     }
 
