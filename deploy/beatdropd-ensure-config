@@ -113,3 +113,8 @@ if ! has_config; then
     echo "beatdropd-ensure-config: failed to extract AID${aid} speaker config into $STATE_DIR" >&2
     exit 1
 fi
+
+if [ "${BEATDROPD_RESTART_ON_EXTRACT:-0}" = 1 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl reset-failed beatdropd.service 2>/dev/null || :
+    systemctl restart beatdropd.service 2>/dev/null || :
+fi

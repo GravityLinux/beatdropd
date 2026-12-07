@@ -1,0 +1,15 @@
+[Unit]
+Description=Retry Gravity speaker tuning extraction once online
+Documentation=https://github.com/GravityLinux
+After=network-online.target beatdropd-setup.service
+Wants=network-online.target
+ConditionPathExists=/proc/device-tree/chosen/apple,acoustic-id
+
+[Service]
+Type=oneshot
+Environment=BEATDROPD_RESTART_ON_EXTRACT=1
+ExecStart=/usr/libexec/beatdropd-ensure-config
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
