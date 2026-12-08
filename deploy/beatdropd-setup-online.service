@@ -4,12 +4,15 @@ Documentation=https://github.com/GravityLinux
 After=network-online.target beatdropd-setup.service
 Wants=network-online.target
 ConditionPathExists=/proc/device-tree/chosen/apple,acoustic-id
+StartLimitIntervalSec=180
+StartLimitBurst=12
 
 [Service]
-Type=oneshot
+Type=exec
 Environment=BEATDROPD_RESTART_ON_EXTRACT=1
 ExecStart=/usr/libexec/beatdropd-ensure-config
-RemainAfterExit=yes
+Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
