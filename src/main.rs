@@ -2382,6 +2382,54 @@ mod tests {
             "AID36 without speaker_id must reach HashMismatch, not MissingSpeakerId: {err36:?}"
         );
 
+        // Single-tuning boards (e.g. AID37 / J713) only have a unified speaker_id=None strip,
+        // even when hardware ADT populates apple,speaker-id=3. Must match the unified allowlist
+        // entry and load cleanly rather than failing with UnknownBoard.
+        let mut cfg37 = sample_device_config(SenseMode::OpenLoop);
+        cfg37.acoustic_id = 37;
+        cfg37.speaker_id = None;
+        let bytes37 = serde_json::to_vec(&cfg37).unwrap();
+        let sha37 = crate::config::sha256_hex(&bytes37);
+        let p37 = dir.join("AID37.json");
+        std::fs::write(&p37, &bytes37).unwrap();
+        let sha37_static: &'static str = Box::leak(sha37.into_boxed_str());
+        let sha37_list: &'static [&'static str] = Box::leak(Box::new([sha37_static]));
+        let allow37 = [ExpectedHashEntry {
+            acoustic_id: 37,
+            speaker_id: None,
+            sha256_allowlist: sha37_list,
+        }];
+        let hw_aid37_spk3 = HardwareIdentity {
+            acoustic_id: 37,
+            speaker_id: Some(3),
+            spts: vec![],
+        };
+        assert_eq!(hw_aid37_spk3.config_path(&dir), p37);
+        let loaded37 = load_and_verify_config(&p37, &hw_aid37_spk3, &allow37)
+            .expect("single-tuning AID37 with hardware speaker_id=Some(3) must load unified config");
+        assert_eq!(loaded37.acoustic_id, 37);
+        assert_eq!(loaded37.speaker_id, None);
+
+        // Multi-vendor boards (even those that also have a generic entry like AID36) must still
+        // fail closed with UnknownBoard for an unregistered vendor speaker_id.
+        let hw_aid36_spk2 = HardwareIdentity {
+            acoustic_id: 36,
+            speaker_id: Some(2),
+            spts: vec![],
+        };
+        let err36_spk2 = load_and_verify_config(&dummy, &hw_aid36_spk2, EXPECTED_CONFIG_HASHES)
+            .expect_err("unknown vendor speaker_id on multi-vendor board must fail closed");
+        assert!(
+            matches!(
+                err36_spk2,
+                ConfigError::UnknownBoard {
+                    acoustic_id: 36,
+                    speaker_id: Some(2)
+                }
+            ),
+            "expected UnknownBoard for AID36 speaker_id=Some(2), got {err36_spk2:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

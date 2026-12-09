@@ -1729,16 +1729,16 @@ pub fn load_and_verify_config(
     hw: &HardwareIdentity,
     allowlist: &[ExpectedHashEntry],
 ) -> Result<DeviceConfig, ConfigError> {
+    let has_vendor_entries = allowlist
+        .iter()
+        .any(|e| e.acoustic_id == hw.acoustic_id && e.speaker_id.is_some());
+    let has_generic_entry = allowlist
+        .iter()
+        .any(|e| e.acoustic_id == hw.acoustic_id && e.speaker_id.is_none());
+
     // Refuse silent generic fallback when an acoustic_id has distinct vendor-specific
     // configs and no generic (speaker_id: None) allowlist entry.
-    if hw.speaker_id.is_none()
-        && allowlist
-            .iter()
-            .any(|e| e.acoustic_id == hw.acoustic_id && e.speaker_id.is_some())
-        && !allowlist
-            .iter()
-            .any(|e| e.acoustic_id == hw.acoustic_id && e.speaker_id.is_none())
-    {
+    if hw.speaker_id.is_none() && has_vendor_entries && !has_generic_entry {
         return Err(ConfigError::MissingSpeakerId {
             acoustic_id: hw.acoustic_id,
         });
@@ -1752,12 +1752,23 @@ pub fn load_and_verify_config(
         source,
     })?;
 
-    // Look up exact (acoustic_id, speaker_id); never silently downgrade a known multi-vendor
-    // speaker_id to an unindexed generic entry.
+    // Look up exact (acoustic_id, speaker_id). Never silently downgrade a known multi-vendor
+    // speaker_id to a generic entry; only fall back to `speaker_id: None` when the board has
+    // no vendor-specific allowlist entries at all (single-tuning boards such as AID37/J713
+    // whose ADT still exposes a hardware `apple,speaker-id`).
     let entry = if hw.speaker_id.is_some() {
         allowlist
             .iter()
             .find(|e| e.acoustic_id == hw.acoustic_id && e.speaker_id == hw.speaker_id)
+            .or_else(|| {
+                if !has_vendor_entries {
+                    allowlist
+                        .iter()
+                        .find(|e| e.acoustic_id == hw.acoustic_id && e.speaker_id.is_none())
+                } else {
+                    None
+                }
+            })
     } else {
         allowlist
             .iter()
@@ -1795,12 +1806,12 @@ pub fn load_and_verify_config(
             hw_id: hw.acoustic_id,
         });
     }
-    if hw.speaker_id.is_some() && cfg.speaker_id != hw.speaker_id {
+    if cfg.speaker_id != entry.speaker_id {
         return Err(ConfigError::InvalidParam {
             field: "speaker_id".to_string(),
             detail: format!(
-                "config speaker_id {:?} does not match hardware speaker_id {:?}",
-                cfg.speaker_id, hw.speaker_id
+                "config speaker_id {:?} does not match expected allowlist speaker_id {:?} (hardware speaker_id {:?})",
+                cfg.speaker_id, entry.speaker_id, hw.speaker_id
             ),
         });
     }
