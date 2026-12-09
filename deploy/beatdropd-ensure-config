@@ -37,32 +37,60 @@ aid="$(read_acoustic_id 2>/dev/null || true)"
 [ -n "$aid" ] || exit 0
 
 has_config() {
+    dir="$1"
     for f in \
-        "$STATE_DIR/AID${aid}.json" \
-        "$STATE_DIR/AID${aid}_spk"*.json \
-        "$STATE_DIR/AID${aid}-"*.json
+        "$dir/AID${aid}.json" \
+        "$dir/AID${aid}_spk"*.json \
+        "$dir/AID${aid}-"*.json
     do
         [ -s "$f" ] && return 0
     done
     return 1
 }
 
+purge_configs() {
+    dir="$1"
+    for f in \
+        "$dir/AID${aid}.json" \
+        "$dir/AID${aid}_spk"*.json \
+        "$dir/AID${aid}-"*.json
+    do
+        if [ -e "$f" ] || [ -L "$f" ]; then
+            rm -f "$f"
+        fi
+    done
+}
+
 config_valid() {
-    has_config || return 1
+    dir="$1"
+    has_config "$dir" || return 1
     if [ -x /usr/bin/beatdropd ]; then
-        /usr/bin/beatdropd --config-dir "$STATE_DIR" --verify >/dev/null 2>&1 || return 1
+        /usr/bin/beatdropd --config-dir "$dir" --verify >/dev/null 2>&1 || return 1
     fi
     return 0
 }
 
-if config_valid; then
+if config_valid "$STATE_DIR"; then
+    if [ "${BEATDROPD_RESTART_ON_EXTRACT:-0}" = 1 ] && command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-failed --quiet beatdropd.service 2>/dev/null; then
+            systemctl reset-failed beatdropd.service 2>/dev/null || :
+            systemctl restart beatdropd.service 2>/dev/null || :
+        fi
+    fi
     exit 0
 fi
 
-mkdir -p "$STATE_DIR"
+# Delete any pre-existing malformed, 0-byte, broken-symlink, or hash-mismatched config before regenerating.
+if has_config "$STATE_DIR"; then
+    echo "beatdropd-ensure-config: deleting invalid/mismatched AID${aid} config in $STATE_DIR before regenerating" >&2
+fi
+purge_configs "$STATE_DIR"
+
+mkdir -p "$STATE_DIR" || exit 1
 
 esp_dir=""
 umount_esp=0
+stage_dir=""
 cleanup() {
     if [ "$umount_esp" = 1 ] && [ -n "$esp_dir" ]; then
         umount "$esp_dir" 2>/dev/null || :
@@ -70,47 +98,84 @@ cleanup() {
     if [ -n "$esp_dir" ] && [ -d "$esp_dir" ]; then
         rmdir "$esp_dir" 2>/dev/null || :
     fi
+    if [ -n "$stage_dir" ] && [ -d "$stage_dir" ]; then
+        rm -rf "$stage_dir" 2>/dev/null || :
+    fi
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+stage_base="/run"
+[ -d "$stage_base" ] && [ -w "$stage_base" ] || stage_base="${TMPDIR:-/tmp}"
+stage_dir="$(mktemp -d "${stage_base}/beatdropd-stage.XXXXXX")" || exit 1
 
 all_fw=""
 if command -v mount_sys_esp >/dev/null 2>&1; then
-    esp_dir="$(mktemp -d /run/beatdropd-esp.XXXXXX)"
-    # Run mount_sys_esp in a subshell so its internal `set -e` cannot abort this script.
-    if ( mount_sys_esp "$esp_dir" >/dev/null 2>&1 ); then
-        umount_esp=1
-        if [ -f "$esp_dir/gravity/all_firmware.tar.gz" ]; then
-            all_fw="$esp_dir/gravity/all_firmware.tar.gz"
+    if esp_dir="$(mktemp -d "${stage_base}/beatdropd-esp.XXXXXX")"; then
+        # Run mount_sys_esp in a subshell so its internal `set -e` cannot abort this script.
+        if ( mount_sys_esp "$esp_dir" >/dev/null 2>&1 ); then
+            umount_esp=1
+            if [ -f "$esp_dir/gravity/all_firmware.tar.gz" ]; then
+                all_fw="$esp_dir/gravity/all_firmware.tar.gz"
+            fi
         fi
     fi
 fi
 
 # Tier 1: offline extraction from installer-staged all_firmware.tar.gz on the System ESP.
 if [ -n "$all_fw" ]; then
-    "$EXTRACTOR" --output-dir "$STATE_DIR" --all-firmware "$all_fw" || :
+    "$EXTRACTOR" --output-dir "$stage_dir" --all-firmware "$all_fw" || :
 fi
 
 # Tier 2 / Tier 3 fallback if Tier 1 did not provide valid tunings for this AcousticID.
-if ! config_valid; then
-    "$EXTRACTOR" --output-dir "$STATE_DIR" --fetch-apple || :
+if ! config_valid "$stage_dir"; then
+    purge_configs "$stage_dir"
+    "$EXTRACTOR" --output-dir "$stage_dir" --fetch-apple || :
 fi
 
+if ! config_valid "$stage_dir"; then
+    echo "beatdropd-ensure-config: failed to extract valid AID${aid} speaker config" >&2
+    exit 1
+fi
+
+has_beatdropd_user=0
 if id -u beatdropd >/dev/null 2>&1; then
+    has_beatdropd_user=1
     chown beatdropd:beatdropd "$STATE_DIR" 2>/dev/null || :
-    for f in \
-        "$STATE_DIR/AID${aid}.json" \
-        "$STATE_DIR/AID${aid}_spk"*.json \
-        "$STATE_DIR/AID${aid}-"*.json
-    do
-        if [ -e "$f" ]; then
-            chown beatdropd:beatdropd "$f" 2>/dev/null || :
-            chmod 0644 "$f" 2>/dev/null || :
-        fi
-    done
 fi
 
-if ! config_valid; then
-    echo "beatdropd-ensure-config: failed to extract valid AID${aid} speaker config into $STATE_DIR" >&2
+# Atomically install verified configs from staging into STATE_DIR (copying so SELinux
+# labels inherit from STATE_DIR, then renaming into place).
+purge_configs "$STATE_DIR"
+for f in \
+    "$stage_dir/AID${aid}.json" \
+    "$stage_dir/AID${aid}_spk"*.json \
+    "$stage_dir/AID${aid}-"*.json
+do
+    [ -f "$f" ] || continue
+    base="$(basename "$f")"
+    tmp_dst="$STATE_DIR/.${base}.tmp.$$"
+    if ! cp "$f" "$tmp_dst"; then
+        rm -f "$tmp_dst"
+        purge_configs "$STATE_DIR"
+        echo "beatdropd-ensure-config: failed to copy $base into $STATE_DIR" >&2
+        exit 1
+    fi
+    chmod 0644 "$tmp_dst" 2>/dev/null || :
+    if [ "$has_beatdropd_user" = 1 ]; then
+        chown beatdropd:beatdropd "$tmp_dst" 2>/dev/null || :
+    fi
+    if ! mv -f "$tmp_dst" "$STATE_DIR/$base"; then
+        rm -f "$tmp_dst"
+        purge_configs "$STATE_DIR"
+        echo "beatdropd-ensure-config: failed to install $base into $STATE_DIR" >&2
+        exit 1
+    fi
+done
+
+if ! config_valid "$STATE_DIR"; then
+    purge_configs "$STATE_DIR"
+    echo "beatdropd-ensure-config: installed AID${aid} speaker config failed verification in $STATE_DIR" >&2
     exit 1
 fi
 
