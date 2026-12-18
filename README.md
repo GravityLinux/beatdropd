@@ -43,6 +43,34 @@ https://github.com/ADevWithAnIdea/mac-speaker-re
 The whole codebase is written from scratch and does not use any code from other
 audio safety or tuning daemons.
 
+## NixOS
+
+The flake provides the package (`packages.<system>.beatdropd`), an overlay and
+a NixOS module. The module brings its own package. The overlay takes
+`gravity-firmware` from pkgs, so use it together with the
+[GravityLinux/scripts](https://github.com/GravityLinux/scripts) overlay.
+
+```nix
+{
+  inputs.beatdropd.url = "github:GravityLinux/beatdropd";
+
+  outputs = { nixpkgs, beatdropd, ... }: {
+    nixosConfigurations.mac = nixpkgs.lib.nixosSystem {
+      system = "aarch64-linux";
+      modules = [
+        beatdropd.nixosModules.default
+        {
+          services.pipewire.enable = true;
+          services.beatdropd.enable = true;
+        }
+      ];
+    };
+  };
+}
+```
+
+The module needs PipeWire with WirePlumber and the kernel's speaker drivers.
+
 ## Legal
 
 Copyright (c) 2026 The Gravity Linux Contributors
